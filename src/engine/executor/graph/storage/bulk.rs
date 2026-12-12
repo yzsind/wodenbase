@@ -1032,6 +1032,9 @@ fn import_new_graph(
 ) -> Result<GraphImportStatistics, QueryError> {
     let started = Instant::now();
     db.check_dml_allowed(txn)?;
+    if manifest.indexes.iter().any(|index| index.spec.edge) {
+        return Err(invalid("Create UNIQUE EDGE indexes after graph import"));
+    }
     let mut dictionary = LabelIds::new();
     for edge in &manifest.edges {
         for label in &edge.source.labels {

@@ -32,10 +32,10 @@ feature error.
 | Area | Supported forms |
 | --- | --- |
 | Graph catalog and session | `SHOW GRAPHS`, `CREATE GRAPH`, `DROP GRAPH`, `SESSION SET GRAPH`, `SESSION RESET GRAPH`. Graph names resolve in the selected MySQL database. A graph selection stays attached to its original object identity. Select the replacement explicitly after dropping and recreating a graph. |
-| Graph updates | [Node MERGE by unique key](graph-queries.md#merge-by-a-unique-key). Node and edge `INSERT`, including edges between nodes bound in a preceding `MATCH`. `SET` and `REMOVE` support individual labels and properties. `DELETE` rejects nodes with incident edges. `DETACH DELETE` removes those edges in the same statement. |
+| Graph updates | [Node MERGE](graph-queries.md#merge-by-a-unique-key) and [edge MERGE](graph-queries.md#merge-an-edge-between-bound-nodes) by unique key. Node and edge `INSERT`, including edges between nodes bound in a preceding `MATCH`. `SET` and `REMOVE` support individual labels and properties. `DELETE` rejects nodes with incident edges. `DETACH DELETE` removes those edges in the same statement. |
 | Patterns | `MATCH`, `OPTIONAL MATCH`, comma-separated and consecutive patterns, named paths, conjunctive labels, inline properties and predicates. Match edges with `-[e]->`, `<-[e]-`, `-[e]-`, or `~[e]~` for outgoing, incoming, any direction, or undirected, respectively. |
 | Traversal | Bounded `{n}` or `{lower,upper}` quantifiers after an edge pattern. `WALK` allows repeated elements, `TRAIL` forbids repeated edges, and `ACYCLIC` forbids repeated nodes. `ANY SHORTEST` selects one minimum-hop path per endpoint pair after applying inline predicates. The matching clause's trailing `WHERE` filters the selected paths. See [weighted and top-K paths](graph-queries.md#rank-bounded-paths). |
-| Input and results | Scalar literals, graph properties, comparisons, Boolean predicates, `FOR name IN [values]` with scalars or records, `FOR name IN JSON(?)`, grouped aggregates, `RETURN`, `DISTINCT`, `ORDER BY`, `LIMIT`, `ELEMENT_ID`, `PATH_LENGTH`, and `CAST` to `STRING`, `INT64`, `FLOAT64`, or `BOOLEAN`. |
+| Input and results | Scalar literals, graph properties, comparisons, Boolean predicates, `IN`, `NOT IN`, short-circuit `COALESCE`, `FOR name IN [values]` with scalars or records, `FOR name IN JSON(?)`, grouped aggregates, `RETURN`, `DISTINCT`, `ORDER BY`, `LIMIT`, [per-input limits](graph-queries.md#use-sql-rows-as-traversal-seeds), `ELEMENT_ID`, `PATH_LENGTH`, `PATH_COST`, `PATH_NODE_ID`, `PATH_EDGE_ID`, and `CAST` to `STRING`, `INT64`, `FLOAT64`, or `BOOLEAN`. |
 
 MySQL prepared statements accept positional `?` markers. wodenbase returns dynamic
 properties and composite graph values as JSON. Use a scalar `CAST` for a typed
@@ -72,12 +72,13 @@ Incomparable inputs and overflow raise errors.
 ### Discover graphs and published objects
 
 These commands require `SELECT` on the current database. They do not change
-the selected graph. The last two show only published node property indexes
-and projections visible to the statement, respectively.
+the selected graph. The three object lists show published node indexes,
+edge constraints and projections visible to the statement.
 
 ```sql
 SHOW GRAPHS;
 SHOW GRAPH INDEXES ON knowledge;
+SHOW GRAPH EDGE INDEXES ON knowledge;
 SHOW GRAPH PROJECTIONS ON knowledge;
 ```
 
@@ -277,8 +278,10 @@ graph program are unsupported. `EXPLAIN FORMAT=TREE` or `JSON` reports
 the graph scan, match shape, traversal bounds and result operations.
 `EXPLAIN ANALYZE` runs the query and reports [graph runtime counters](graph-queries.md#measure-a-graph-scan). For a simple node scan, an integer equality
 on a `CAST(... AS INT64)` column can use a visible INT64 property index.
-The outer SQL predicate still checks the result. A simple read-only `LIMIT`
-can stop enumeration of literal `FOR` combinations early. Blocking operations
+Small `IN` lists of up to 128 compatible keys may use multiple unique index
+probes. The outer SQL predicate still checks the result. A simple read-only
+`LIMIT` can stop enumeration of literal `FOR` combinations, a single label
+scan or a labeled one-hop traversal early when the output is safe to truncate. Blocking operations
 such as a full sort can still require large intermediate results.
 
 See the [four-branch RRF example](hybrid-search.md#fuse-a-live-graph-branch)

@@ -280,34 +280,54 @@ impl GraphStore<'_> {
         deleted: bool,
         change: Option<(&str, bool)>,
     ) -> Result<(), QueryError> {
-        let source = GraphStore::new_internal(self.db, self.table.clone(), self.current())?;
-        for rid in source.prefix(
-            "g_out",
-            IndexKey(smallvec![KeyPart::UInt(DEFINITION)]),
-            source.txn,
-        )? {
-            if let Some(row) = source.read_at(rid, source.txn)? {
-                let descriptor =
-                    decode_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
-                if descriptor.state != ObjectState::Public
-                    || descriptor.spec.node != element.node()
-                    || change.is_some_and(|(field, label)| {
-                        if label {
-                            descriptor.spec.label != field
-                        } else {
-                            !descriptor.spec.fields.iter().any(|value| value == field)
-                        }
-                    })
-                {
-                    continue;
+        // A table write binding prevents a change of public definitions during DML.
+        if self.write_projections.is_none() {
+            let mut defs = Vec::new();
+            let view = self.current();
+            for rid in self.prefix(
+                "g_out",
+                IndexKey(smallvec![KeyPart::UInt(DEFINITION)]),
+                view,
+            )? {
+                if let Some(row) = self.read_at(rid, view)? {
+                    let descriptor =
+                        decode_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
+                    if descriptor.state == ObjectState::Public {
+                        let spec = descriptor.spec;
+                        self.charge(
+                            std::mem::size_of::<(u64, ReadProjection)>()
+                                + spec.label.capacity()
+                                + spec.fields.capacity() * std::mem::size_of::<String>()
+                                + spec.fields.iter().map(String::capacity).sum::<usize>(),
+                        )?;
+                        defs.push((uint(&row.values[ID])?, spec));
+                    }
                 }
-                self.sync_projection_owner(
-                    uint(&row.values[ID])?,
-                    &descriptor.spec,
-                    element,
-                    (!deleted).then_some(&source),
-                )?;
             }
+            self.write_projections = Some(defs.into());
+        }
+        let defs = self.write_projections.as_ref().unwrap().clone();
+        let mut source = None;
+        for (owner, spec) in defs.iter() {
+            if spec.node != element.node()
+                || change.is_some_and(|(field, label)| {
+                    if label {
+                        spec.label != field
+                    } else {
+                        !spec.fields.iter().any(|name| name == field)
+                    }
+                })
+            {
+                continue;
+            }
+            if !deleted && source.is_none() {
+                source = Some(GraphStore::new_internal(
+                    self.db,
+                    self.table.clone(),
+                    self.current(),
+                )?);
+            }
+            self.sync_projection_owner(*owner, spec, element, source.as_ref())?;
         }
         self.packed = StatementProjection::default();
         self.projected_values.remove(&element.row);

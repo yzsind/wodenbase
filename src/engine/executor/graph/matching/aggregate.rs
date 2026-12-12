@@ -13,7 +13,7 @@ pub(super) fn weighted_roots<'p>(
     };
     let clause = match program.clauses.as_slice() {
         [c] => c,
-        [Clause::For(_, _), c] => c,
+        [Clause::For(..) | Clause::ForJson(..) | Clause::ForTable(..), c] => c,
         _ => return Ok(None),
     };
     let Clause::Match {
@@ -83,7 +83,10 @@ pub(super) fn weighted_roots<'p>(
                 }
             }
         }
-        let anchors = sources.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        // Read each root once, then apply its degree to every binding.
+        let mut anchors = sources.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        anchors.sort_unstable();
+        anchors.dedup();
         let neighbors = store.labeled_adjacency(
             &anchors,
             step.direction,
@@ -102,10 +105,15 @@ pub(super) fn weighted_roots<'p>(
         } else {
             None
         };
+        let mut degree = crate::util::fast_hash::ah_hash_map();
+        let mut scratch = super::super::super::mem_budget::ScopedCharge::new(0);
+        scratch.add(anchors.len().saturating_mul(64))?;
         for (id, mut row) in sources {
-            let n = neighbors.get(&id).map_or(0, |edges| match &members {
-                Some(set) => edges.iter().filter(|e| set.contains(&e.node)).count(),
-                None => edges.len(),
+            let n = *degree.entry(id).or_insert_with(|| {
+                neighbors.get(&id).map_or(0, |edges| match &members {
+                    Some(set) => edges.iter().filter(|e| set.contains(&e.node)).count(),
+                    None => edges.len(),
+                })
             });
             if n > 0 {
                 if let Some(end) = end {
@@ -324,4 +332,49 @@ pub(super) fn optional_weights<'p>(
         }
     }
     Ok(Some(weights))
+}
+
+// COUNT(*) over isolated node patterns factorizes. No reordering is
+// observable here and a dependent, optional or fallible pattern opts out.
+pub(super) fn independent_count(
+    store: &mut GraphStore<'_>,
+    program: &Program,
+) -> Result<Option<i64>, QueryError> {
+    let Some(projection) = &program.result else {
+        return Ok(None);
+    };
+    let [Clause::Match {
+        patterns,
+        optional: false,
+        predicate: None,
+    }] = program.clauses.as_slice()
+    else {
+        return Ok(None);
+    };
+    if patterns.len() < 2
+        || !matches!(projection.items.as_slice(), [(Expression::Count(None), _)])
+        || projection.distinct
+        || !projection.order.is_empty()
+        || projection.limit.is_some()
+    {
+        return Ok(None);
+    }
+    let mut names = crate::util::fast_hash::ah_hash_set();
+    for p in patterns {
+        if !p.steps.is_empty() || p.path.is_some() || p.shortest || p.start.predicate.is_some() ||
+        p.start.variable.as_ref().is_some_and(|v|!names.insert(v)) ||
+        p.start.properties.iter().any(|(_,e)|!matches!(e,Expression::Atom(i) if matches!(program.atoms[*i],Expr::Literal(_)))) {
+            return Ok(None);
+        }
+    }
+    let mut count = Some(1i64);
+    for p in patterns {
+        crate::engine::cancel::check_cancelled()?;
+        let n = match_pattern(store, &program.atoms, Bindings::new(), p, None)?.len();
+        if n == 0 {
+            return Ok(Some(0));
+        }
+        count = count.and_then(|v| v.checked_mul(n as i64));
+    }
+    Ok(Some(count.ok_or_else(|| invalid("Graph COUNT overflow"))?))
 }

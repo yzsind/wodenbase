@@ -79,6 +79,10 @@ pub(super) fn execute(
     let bounded = bounded::rows(store, program, row_goal)?;
     if let Some(t) = &mut store.trace {
         t.bounded_scans += u64::from(bounded.is_some());
+        t.row_goal = row_goal;
+        if bounded.is_some() {
+            t.algorithm("bounded");
+        }
     }
     let skip = if bounded.is_some() {
         program.clauses.len()
@@ -136,9 +140,9 @@ pub(super) fn execute(
                     }
                     for expression in list {
                         let value = eval(store, &program.atoms, row, expression)?;
-                        reserve_binding(store, row)?;
                         let mut row = row.clone();
                         row.insert(name, Bound::Scalar(value));
+                        reserve_binding(store, &row)?;
                         next.push(row);
                     }
                 }
@@ -152,6 +156,14 @@ pub(super) fn execute(
                 patterns,
                 predicate,
             } => {
+                if let Some(projection) = program
+                    .result
+                    .as_ref()
+                    .filter(|p| matches!(p.limit, Some(Expression::PerInputLimit(_))))
+                {
+                    store.algorithm("per_input_top_k");
+                    return per_input(store, program, projection, columns, rows, position);
+                }
                 if program
                     .clauses
                     .last()
@@ -163,26 +175,40 @@ pub(super) fn execute(
                         clause,
                         &mut rows,
                     )? {
+                        store.algorithm("optional_weights");
                         weights = Some(counts);
                         continue;
                     }
                 }
+                if patterns.len() > 1 {
+                    if let Some(count) = aggregate::independent_count(store, program)? {
+                        store.algorithm("independent_count");
+                        return Ok(QueryResponse::ResultSet(ResultSet {
+                            columns,
+                            rows: vec![vec![Value::Int(count)]],
+                        }));
+                    }
+                }
                 if let Some(count) = degree_count(store, program, &rows)? {
+                    store.algorithm("degree_count");
                     return Ok(QueryResponse::ResultSet(ResultSet {
                         columns,
                         rows: vec![vec![Value::Int(count)]],
                     }));
                 }
                 if let Some((groups, counts)) = aggregate::weighted_roots(store, program, &rows)? {
+                    store.algorithm("weighted_roots");
                     rows = groups;
                     weights = Some(counts);
                     continue;
                 }
                 if let Some(endpoints) = distinct::targets(store, program, &rows)? {
+                    store.algorithm("distinct_targets");
                     rows = endpoints;
                     continue;
                 }
                 if let Some(winners) = ordered::candidates(store, program, &rows)? {
+                    store.algorithm("ordered_index");
                     rows = winners;
                     continue;
                 }
@@ -201,6 +227,26 @@ pub(super) fn execute(
                     let props = properties(store, &program.atoms, row, node)?;
                     let (entry, inserted) = store.merge_node(&node.labels, props)?;
                     bind_inserted(row, node, entry)?;
+                    affected += u64::from(inserted);
+                }
+            }
+            Clause::MergeEdge {
+                from,
+                to,
+                direction,
+                edge,
+            } => {
+                for row in &mut rows {
+                    crate::engine::cancel::check_cancelled()?;
+                    let (Bound::Element(src), Bound::Element(dst)) =
+                        (values::binding(row, from)?, values::binding(row, to)?)
+                    else {
+                        return Err(invalid("Edge MERGE requires bound nodes"));
+                    };
+                    let props = properties(store, &program.atoms, row, edge)?;
+                    let (entry, inserted) =
+                        store.merge_edge(*src, *dst, *direction, &edge.labels, props)?;
+                    bind_inserted(row, edge, entry)?;
                     affected += u64::from(inserted);
                 }
             }
@@ -374,7 +420,8 @@ pub(super) fn execute(
         && limit > 0
         && limit < (rows.len() / 2) as u64
     {
-        let winners = input.top_k(store, &rows, limit as usize)?;
+        store.algorithm("top_k");
+        let winners = input.top_k(store, rows, limit as usize)?;
         let result = input
             .project_slice(store, &winners)?
             .into_iter()
@@ -391,7 +438,20 @@ pub(super) fn execute(
         {
             let mut integers =
                 input.project(store, &rows, GraphProjection::project_integer_slice)?;
-            integers.sort_unstable_by_key(|cell| (cell.is_none(), cell.unwrap_or_default()));
+            let key = |cell: &Option<i64>| (cell.is_none(), cell.unwrap_or_default());
+            let take = usize::try_from(limit).unwrap_or(usize::MAX);
+            if take < integers.len() / 2 {
+                store.algorithm("integer_top_k");
+                integers.select_nth_unstable_by(take, |a, b| {
+                    if ascending {
+                        key(a).cmp(&key(b))
+                    } else {
+                        key(b).cmp(&key(a))
+                    }
+                });
+                integers.truncate(take);
+            }
+            integers.sort_unstable_by_key(key);
             if !ascending {
                 integers.reverse();
             }
@@ -442,6 +502,71 @@ pub(super) fn execute(
     }))
 }
 
+// Partition by input position rather than by the business key. Evaluate
+// each expansion once, retaining only its winners for the final result.
+fn per_input<'p>(
+    store: &mut GraphStore<'_>,
+    program: &'p Program,
+    projection: &'p Projection,
+    columns: Vec<Column>,
+    seeds: Vec<Bindings<'p>>,
+    position: usize,
+) -> Result<QueryResponse, QueryError> {
+    let limit = eval(
+        store,
+        &program.atoms,
+        &Bindings::new(),
+        projection.limit.as_ref().unwrap(),
+    )?
+    .as_u64()
+    .ok_or_else(|| invalid("GQL LIMIT requires a nonnegative integer"))?;
+    let input = GraphProjection {
+        atoms: &program.atoms,
+        projection,
+        columns: &columns,
+        limit,
+        wire_order: true,
+    };
+    let mut output = Vec::new();
+    for seed in seeds {
+        crate::engine::cancel::check_cancelled()?;
+        let mut rows = vec![seed];
+        for clause in &program.clauses[position..] {
+            let Clause::Match {
+                patterns,
+                optional,
+                predicate,
+            } = clause
+            else {
+                return Err(invalid("Only MATCH may follow a partitioned FOR"));
+            };
+            rows = match_clause(
+                store,
+                &program.atoms,
+                rows,
+                patterns,
+                predicate.as_ref(),
+                *optional,
+            )?;
+        }
+        let k = rows.len().min(usize::try_from(limit).unwrap_or(usize::MAX));
+        if k == 0 {
+            continue;
+        }
+        let winners = input.top_k(store, rows, k)?;
+        output.extend(
+            input
+                .project_slice(store, &winners)?
+                .into_iter()
+                .map(|(row, _)| row),
+        );
+    }
+    Ok(QueryResponse::ResultSet(ResultSet {
+        columns,
+        rows: output,
+    }))
+}
+
 fn grouped_result(
     store: &mut GraphStore<'_>,
     atoms: &[Expr],
@@ -451,6 +576,12 @@ fn grouped_result(
     limit: u64,
     weights: Option<&[i64]>,
 ) -> Result<QueryResponse, QueryError> {
+    store.algorithm("hash_aggregate");
+    #[derive(Hash, PartialEq, Eq)]
+    enum GroupKey {
+        Scalar(Json),
+        Encoded(Vec<u8>),
+    }
     let mut groups = Vec::<Vec<Json>>::new();
     let mut indices = crate::util::fast_hash::ah_hash_map();
     let mut variables = SmallVec::new();
@@ -511,20 +642,33 @@ fn grouped_result(
                     .iter()
                     .map(|(_, expr)| eval(store, atoms, row, expr))
                     .collect::<Result<Vec<_>, _>>()?;
-                let normalized: Vec<_> = key.iter().map(values::distinct_value).collect();
-                let bytes = serde_json::to_vec(&normalized)
-                    .map_err(|_| invalid("Cannot encode graph grouping key"))?;
-                if let Some(index) = indices.get(&bytes) {
+                let group_key = match key.as_slice() {
+                    [value] if !value.is_object() && !value.is_array() => {
+                        GroupKey::Scalar(values::distinct_value(value))
+                    }
+                    _ => {
+                        let normalized: Vec<_> = key.iter().map(values::distinct_value).collect();
+                        GroupKey::Encoded(
+                            serde_json::to_vec(&normalized)
+                                .map_err(|_| invalid("Cannot encode graph grouping key"))?,
+                        )
+                    }
+                };
+                if let Some(index) = indices.get(&group_key) {
                     *index
                 } else {
+                    let bytes = match &group_key {
+                        GroupKey::Scalar(value) => json_size(value),
+                        GroupKey::Encoded(bytes) => bytes.capacity(),
+                    };
                     store.charge(
-                        bytes.capacity()
+                        bytes
                             + 96
                             + empty.len() * std::mem::size_of::<Json>()
                             + key.iter().map(json_size).sum::<usize>(),
                     )?;
                     let index = groups.len();
-                    indices.insert(bytes, index);
+                    indices.insert(group_key, index);
                     let mut values = empty.clone();
                     for ((slot, _), value) in keys.iter().zip(key) {
                         values[*slot] = value;
@@ -643,13 +787,19 @@ fn grouped_result(
 }
 
 fn result_integer_order(projection: &Projection, columns: &[Column]) -> Option<(usize, bool)> {
-    let [(Expression::Variable(alias), descending)] = projection.order.as_slice() else {
+    let [(order, descending)] = projection.order.as_slice() else {
         return None;
     };
-    let slot = projection
-        .items
-        .iter()
-        .position(|(_, name)| name == alias)?;
+    // Repeating a projected integer expression has the same ordering and
+    // NULL placement as its alias. Evaluate it just once for each input.
+    let slot = match order {
+        Expression::Variable(alias) => projection
+            .items
+            .iter()
+            .position(|(_, name)| name == alias)?,
+        _ if projection.items.len() == 1 && projection.items[0].0 == *order => 0,
+        _ => return None,
+    };
     matches!(
         columns[slot].column_type,
         ColumnType::LongLong | ColumnType::Tiny
@@ -671,7 +821,7 @@ impl GraphProjection<'_> {
     fn top_k<'p>(
         &self,
         store: &mut GraphStore<'_>,
-        rows: &[Bindings<'p>],
+        mut rows: Vec<Bindings<'p>>,
         k: usize,
     ) -> Result<Vec<Bindings<'p>>, QueryError> {
         let order: Vec<_> = self
@@ -755,10 +905,11 @@ impl GraphProjection<'_> {
             }
         }
         best.sort_unstable_by(compare);
+        store.charge(k * std::mem::size_of::<Bindings<'p>>())?;
         Ok(best
             .into_iter()
             .take(k)
-            .map(|(index, _, _)| rows[index].clone())
+            .map(|(index, _, _)| std::mem::replace(&mut rows[index], Bindings::new()))
             .collect())
     }
 
@@ -820,7 +971,9 @@ impl GraphProjection<'_> {
         collect_properties(expression, &mut variables, &mut fields);
         store.charge(rows.len() * std::mem::size_of::<Option<i64>>())?;
         let mut values = Vec::with_capacity(rows.len());
-        let columns_per_window = if variables.len() == 1 && fields.len() == 1 {
+        let columns_per_window = if self.limit < rows.len() as u64 / 2 {
+            512
+        } else if variables.len() == 1 && fields.len() == 1 {
             8192
         } else {
             1024
@@ -1000,6 +1153,12 @@ fn collect_properties<'a>(
         Expression::Cast(expr, _) | Expression::Not(expr) | Expression::IsNull(expr, _) => {
             collect_properties(expr, variables, fields);
         }
+        Expression::Coalesce(items) => {
+            for expr in items {
+                collect_properties(expr, variables, fields);
+            }
+        }
+        Expression::PathElementId(_, index, _) => collect_properties(index, variables, fields),
         Expression::In(value, entries) => {
             collect_properties(value, variables, fields);
             for entry in entries {
@@ -1071,7 +1230,9 @@ fn degree_count<'p>(
     };
     let (input, clause) = match program.clauses.as_slice() {
         [clause] => (None, clause),
-        [Clause::For(name, _), clause] => (Some(name), clause),
+        [Clause::For(name, _) | Clause::ForJson(name, _) | Clause::ForTable(name, _), clause] => {
+            (Some(name), clause)
+        }
         _ => return Ok(None),
     };
     let Clause::Match {
@@ -1192,7 +1353,19 @@ fn match_clause<'p>(
                 .any(|step| !step.edge.labels.is_empty() || !step.node.labels.is_empty())
             && pattern.steps.iter().all(|step| !step.quantified)
         {
+            store.algorithm("fixed_walk");
             return match_fixed_walk(store, atoms, rows, pattern, predicate);
+        }
+        if !optional && rows.len() == 1 {
+            // No outer row needs to survive for optional fallback, and
+            // there is no second pattern to consume intermediate bindings.
+            return match_pattern(
+                store,
+                atoms,
+                rows.into_iter().next().unwrap(),
+                pattern,
+                predicate,
+            );
         }
     }
     let mut out = Vec::new();
@@ -1341,7 +1514,13 @@ fn match_fixed_walk<'p>(
 ) -> Result<Vec<Bindings<'p>>, QueryError> {
     let mut frontier = Vec::new();
     for row in rows {
-        let (starts, proof) = start_nodes(store, atoms, &row, &pattern.start, predicate)?;
+        let (starts, proof) = start_nodes(
+            store,
+            atoms,
+            &row,
+            &pattern.start,
+            start_filter(pattern, predicate),
+        )?;
         for start in starts {
             if let Some(row) =
                 match_element_with_proof(store, atoms, &row, &pattern.start, start, proof)?
@@ -1420,7 +1599,9 @@ fn expand_frontier<'p>(
     let txn = store.txn;
     let mut chunks = roots.chunks(roots.len().div_ceil(workers.len() + 1));
     let first = chunks.next().unwrap();
-    crate::util::thread_spawn::scope(|scope| {
+    store.share_edge_budget();
+    store.algorithm("parallel_frontier");
+    let result = crate::util::thread_spawn::scope(|scope| {
         let mut tasks = Vec::new();
         for (chunk, lease) in chunks.zip(workers) {
             let table = table.clone();
@@ -1454,7 +1635,9 @@ fn expand_frontier<'p>(
             }
         }
         Ok(result)
-    })
+    });
+    store.finish_parallel_step();
+    result
 }
 
 fn expand_fixed_vertices<'p>(
@@ -1885,6 +2068,31 @@ struct Walk<'p> {
     node: u64,
     depth: usize,
     prefix: usize,
+    cost: Option<Json>,
+}
+
+// A trailing filter runs after expansion. Moving it in front of fallible
+// steps could suppress invalid weights, casts or predicate errors.
+fn start_filter<'a>(
+    pattern: &Pattern,
+    predicate: Option<&'a Expression>,
+) -> Option<&'a Expression> {
+    if matches!(
+        pattern.mode,
+        PathMode::Ranked {
+            weight: Some(_),
+            ..
+        }
+    ) || pattern
+        .steps
+        .iter()
+        .flat_map(|step| [&step.edge, &step.node])
+        .any(|e| e.predicate.is_some() || !e.properties.is_empty())
+    {
+        None
+    } else {
+        predicate
+    }
 }
 
 fn match_pattern<'p>(
@@ -1894,8 +2102,30 @@ fn match_pattern<'p>(
     pattern: &'p Pattern,
     predicate: Option<&Expression>,
 ) -> Result<Vec<Bindings<'p>>, QueryError> {
-    let (starts, proof) = start_nodes(store, atoms, &row, &pattern.start, predicate)?;
+    let (starts, proof) = start_nodes(
+        store,
+        atoms,
+        &row,
+        &pattern.start,
+        start_filter(pattern, predicate),
+    )?;
     let mut out = Vec::new();
+    if pattern.steps.is_empty() && pattern.path.is_none() {
+        // A plain node does not need a path arena, frontier or endpoint map.
+        store.algorithm("node_match");
+        for start in starts {
+            let Some(matched) =
+                match_element_with_proof(store, atoms, &row, &pattern.start, start, proof)?
+            else {
+                continue;
+            };
+            if passes(store, atoms, &matched, predicate)? {
+                reserve_binding(store, &matched)?;
+                out.push(matched.into_owned());
+            }
+        }
+        return Ok(out);
+    }
     for start in starts {
         let Some(row) = match_element_with_proof(store, atoms, &row, &pattern.start, start, proof)?
         else {
@@ -1924,27 +2154,45 @@ fn match_pattern<'p>(
             }
             continue;
         }
-        if let PathMode::Ranked {
-            constraint,
-            count,
-            weight,
-        } = &pattern.mode
-        {
-            ranked::search(
-                store,
-                atoms,
-                &row,
-                start,
-                pattern,
-                predicate,
+        let (mode, count, weight) = match &pattern.mode {
+            PathMode::Ranked {
                 constraint,
-                *count,
-                weight.as_deref(),
-                &mut out,
-            )?;
-            continue;
-        }
-        if let Some(path) = shortest::bound_path(store, pattern, &row, start)? {
+                count,
+                weight,
+            } if pattern.steps.len() == 1 => {
+                store.algorithm("ranked_search");
+                ranked::search(
+                    store,
+                    atoms,
+                    &row,
+                    start,
+                    pattern,
+                    predicate,
+                    constraint,
+                    *count,
+                    weight.as_deref(),
+                    &mut out,
+                )?;
+                continue;
+            }
+            PathMode::Ranked {
+                constraint,
+                count,
+                weight,
+            } => (constraint.as_ref(), *count, weight.as_deref()),
+            mode => (mode, 1, None),
+        };
+        let prebound_path = pattern
+            .path
+            .as_deref()
+            .is_some_and(|name| row.contains_key(name));
+        let shortcut = if prebound_path {
+            None
+        } else {
+            shortest::bound_path(store, pattern, &row, start)?
+        };
+        if let Some(path) = shortcut {
+            store.algorithm("bidirectional");
             if let Some(path) = path {
                 let mut row = row.into_owned();
                 if pattern
@@ -1959,15 +2207,27 @@ fn match_pattern<'p>(
             }
             continue;
         }
+        if pattern.shortest {
+            store.algorithm(if pattern.steps.len() > 1 {
+                "ranked_segments"
+            } else {
+                "shortest_walk"
+            });
+        }
         let mut arena = prefix::Arena::new(pattern, start.id)?;
         let mut frontier = vec![Walk {
             row: row.into_owned(),
             node: start.id,
             depth: 0,
             prefix: 0,
+            cost: weight.map(|_| Json::from(0)),
         }];
         for step in &pattern.steps {
+            // A group predicate or path equality can distinguish parallel
+            // edges that reach the same node at the same depth.
             let simple_shortest = pattern.shortest
+                && !prebound_path
+                && step.edge.variable.is_none()
                 && pattern.steps.len() == 1
                 && pattern.mode == PathMode::Walk
                 && step.quantified;
@@ -1976,7 +2236,8 @@ fn match_pattern<'p>(
                 atoms,
                 frontier,
                 step,
-                &pattern.mode,
+                mode,
+                weight,
                 simple_shortest,
                 &mut arena,
             )?;
@@ -1985,11 +2246,17 @@ fn match_pattern<'p>(
             }
         }
         if pattern.shortest {
-            frontier.sort_by_key(|walk| walk.depth);
+            // Stable ordering makes the traversal order the last tie breaker.
+            frontier.sort_by(|a, b| match (&a.cost, &b.cost) {
+                (Some(x), Some(y)) => values::compare(x, y)
+                    .expect("finite costs")
+                    .then(a.depth.cmp(&b.depth)),
+                _ => a.depth.cmp(&b.depth),
+            });
         }
-        let mut selected = HashSet::new();
+        let mut selected = crate::util::fast_hash::ah_hash_map();
         for mut walk in frontier {
-            if pattern.shortest && selected.contains(&walk.node) {
+            if pattern.shortest && selected.get(&walk.node).copied().unwrap_or(0u8) >= count {
                 continue;
             }
             if let Some(name) = &pattern.path {
@@ -1997,7 +2264,7 @@ fn match_pattern<'p>(
                     &arena.links,
                     walk.prefix,
                     walk.depth,
-                    None,
+                    walk.cost.map(Box::new),
                 ));
                 if !bind(&mut walk.row, name, path) {
                     continue;
@@ -2006,7 +2273,7 @@ fn match_pattern<'p>(
             // Trailing WHERE filters the selected path. It cannot nominate
             // another, longer path to the same destination.
             if pattern.shortest {
-                selected.insert(walk.node);
+                *selected.entry(walk.node).or_insert(0u8) += 1;
             }
             if passes(store, atoms, &walk.row, predicate)? {
                 reserve_binding(store, &walk.row)?;
@@ -2024,6 +2291,97 @@ struct ElementProof {
     predicate: bool,
 }
 
+fn in_candidates(
+    store: &mut GraphStore<'_>,
+    atoms: &[Expr],
+    row: &Bindings<'_>,
+    element: &Element,
+    expr: &Expression,
+    list: &[Expression],
+) -> Result<Option<Vec<ElementRef>>, QueryError> {
+    use crate::graph::IndexType;
+    if let Expression::ElementId(name) = expr {
+        if element.variable.as_ref() != Some(name)
+            || list.len() > relational::MAX_IN_KEYS
+            || !list.iter().all(|e| matches!(e, Expression::Atom(_)))
+        {
+            return Ok(None);
+        }
+        let mut scratch = super::super::mem_budget::ScopedCharge::new(0);
+        scratch.add(list.len() * 48)?;
+        let mut ids = Vec::new();
+        for term in list {
+            let Ok(value) = eval(store, atoms, row, term) else {
+                return Ok(None);
+            };
+            if let Some(id) = value.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut nodes = Vec::new();
+        for id in ids {
+            if let Some(t) = &mut store.trace {
+                t.id_probes += 1;
+            }
+            if let Some(node) = store.lookup(id)? {
+                nodes.push(node);
+            }
+        }
+        return Ok(Some(nodes));
+    }
+    let Expression::Property(name, key) = expr else {
+        return Ok(None);
+    };
+    let [label] = element.labels.as_slice() else {
+        return Ok(None);
+    };
+    if element.variable.as_ref() != Some(name)
+        || list.len() > relational::MAX_IN_KEYS
+        || !list.iter().all(|e| matches!(e, Expression::Atom(_)))
+    {
+        return Ok(None);
+    }
+    let Some(kind) = store.indexed_kind(label, key, true)? else {
+        return Ok(None);
+    };
+    let mut scratch = super::super::mem_budget::ScopedCharge::new(0);
+    scratch.add(list.len() * 96)?;
+    let mut keys = crate::util::fast_hash::ah_hash_set();
+    for term in list {
+        let Ok(value) = eval(store, atoms, row, term) else {
+            return Ok(None);
+        };
+        if value.is_null() {
+            continue;
+        }
+        match kind {
+            IndexType::Int64 if value.as_i64().is_some() => (),
+            IndexType::String
+                if value
+                    .as_str()
+                    .is_some_and(|s| s.len() <= super::storage::MAX_KEY_BYTES) =>
+            {
+                ()
+            }
+            _ => return Ok(None),
+        }
+        scratch.add(json_size(&value))?;
+        keys.insert(value);
+    }
+    let mut nodes = Vec::new();
+    for value in keys {
+        let (hits, _, exact) = store.node_candidates(&element.labels, Some((key, &value)))?;
+        if !exact {
+            return Ok(None);
+        }
+        nodes.extend(hits);
+    }
+    nodes.sort_unstable_by_key(|n| n.id);
+    Ok(Some(nodes))
+}
+
 fn start_nodes<'p>(
     store: &mut GraphStore<'_>,
     atoms: &[Expr],
@@ -2038,6 +2396,16 @@ fn start_nodes<'p>(
             Bound::Null => Ok((Vec::new(), unconstrained)),
             _ => Err(invalid("Node pattern variable must bind a node")),
         };
+    }
+    // A literal IN set is a semijoin. Never turn repeated keys into
+    // duplicate bindings or use it to bypass other predicate errors.
+    if element.properties.is_empty() && !(element.predicate.is_some() && predicate.is_some()) {
+        if let Some(Expression::In(expr, list)) = element.predicate.as_ref().or(predicate) {
+            if let Some(nodes) = in_candidates(store, atoms, row, element, expr, list)? {
+                store.algorithm("multi_seek");
+                return Ok((nodes, unconstrained));
+            }
+        }
     }
     let mut best = None;
     let mut best_rank = 0;
@@ -2092,6 +2460,15 @@ fn start_nodes<'p>(
             }
             safe = visit_equalities(expr, name, &mut consider)?;
         }
+    }
+    // For a missing property, UNKNOWN AND rhs still evaluates rhs.
+    // Only property-map checks reject missing keys unconditionally.
+    // A partial WHERE probe would hide any errors in the remaining terms.
+    if !safe {
+        if !best.as_ref().is_some_and(|(_, _, slot)| slot.is_some()) {
+            best = None;
+        }
+        composite.clear();
     }
     if best_rank < 2 && composite.len() >= 2 {
         if let Some(nodes) = store.composite_candidates(&element.labels, &composite)? {
@@ -2206,6 +2583,27 @@ fn expand_vertices<'p>(
             let mut next = Vec::new();
             let batch_size = adjacency_batch_size(store);
             for window in frontier.chunks(ADJACENCY_WINDOW_SIZE.min(4 * batch_size)) {
+                if let [label] = step.edge.labels.as_slice() {
+                    if store.has_labeled_adjacency()
+                        && step.edge.properties.is_empty()
+                        && step.edge.predicate.is_none()
+                    {
+                        for anchors in window.chunks(batch_size) {
+                            let batch = store.labeled_adjacency(
+                                anchors,
+                                step.direction,
+                                label,
+                                AdjacencyBounds::default(),
+                            )?;
+                            for id in anchors {
+                                if let Some(edges) = batch.get(id) {
+                                    next.extend(edges.iter().map(|e| e.node));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let prefetched = store.adjacent_window(
                     window,
                     step.direction,
@@ -2250,12 +2648,46 @@ fn expand_vertices<'p>(
     Ok(output)
 }
 
+// Named, quantified and ranked paths need physical edge identity even
+// when the label is proven by a directional index.
+fn step_neighbors(
+    store: &mut GraphStore<'_>,
+    id: u64,
+    step: &Step,
+) -> Result<Vec<Neighbor>, QueryError> {
+    if let [label] = step.edge.labels.as_slice() {
+        if store.has_labeled_adjacency() {
+            let mut batch = store.labeled_adjacency(
+                &[id],
+                step.direction,
+                label,
+                AdjacencyBounds::default(),
+            )?;
+            return Ok(batch
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| Neighbor {
+                    node: e.node,
+                    edge: ElementRef {
+                        id: e.edge,
+                        role: e.role,
+                        row: e.row,
+                    },
+                })
+                .collect());
+        }
+    }
+    store.adjacent(id, step.direction)
+}
+
 fn expand<'p>(
     store: &mut GraphStore<'_>,
     atoms: &[Expr],
     walks: Vec<Walk<'p>>,
     step: &'p Step,
     mode: &PathMode,
+    weight: Option<&str>,
     simple_shortest: bool,
     arena: &mut prefix::Arena,
 ) -> Result<Vec<Walk<'p>>, QueryError> {
@@ -2316,6 +2748,7 @@ fn expand<'p>(
                                 node: walk.node,
                                 prefix: walk.prefix,
                                 depth: walk.depth,
+                                cost: walk.cost.clone(),
                             });
                             if finished {
                                 return Ok(output);
@@ -2326,7 +2759,7 @@ fn expand<'p>(
                 if depth == step.upper {
                     continue;
                 }
-                for neighbor in store.adjacent(walk.node, step.direction)? {
+                for neighbor in step_neighbors(store, walk.node, step)? {
                     if prefix::repeats(&arena.links, walk.prefix, mode, &neighbor) {
                         continue;
                     }
@@ -2355,6 +2788,13 @@ fn expand<'p>(
                         node,
                         prefix: arena.push(walk.prefix, node, Some(neighbor.edge))?,
                         depth: walk.depth + 1,
+                        cost: match (weight, &walk.cost) {
+                            (Some(field), Some(cost)) => Some(ranked::advance(
+                                cost,
+                                store.property(neighbor.edge, field)?,
+                            )?),
+                            _ => None,
+                        },
                     });
                 }
             }

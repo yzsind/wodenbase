@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 mod matching;
 pub(super) mod metrics;
 mod relational;
+pub(crate) use relational::filter_key;
 mod storage;
 pub(super) use storage::purge_retired;
 pub(crate) use storage::statistics::graph_statistics;
@@ -134,6 +135,8 @@ fn target(session: &SessionContext, command: &Command) -> Option<(String, String
         | Command::RangeIndex { graph, .. }
         | Command::Analyze(graph)
         | Command::ShowIndexes(graph)
+        | Command::ShowEdgeIndexes(graph)
+        | Command::ShowRetirements(graph)
         | Command::ShowProjections(graph)
         | Command::SetGraph(graph) => {
             Some((session.current_database.clone(), internal_name(graph)))
@@ -182,10 +185,13 @@ pub(super) fn privileges(session: &SessionContext, command: &Command) -> Vec<Req
     match command {
         Command::Create { .. } => privileges.push(Privilege::Create),
         Command::Drop { .. } => privileges.push(Privilege::Drop),
-        Command::Analyze(_) => privileges.extend([Privilege::Select, Privilege::Index]),
+        Command::Analyze(_) | Command::ShowRetirements(_) => {
+            privileges.extend([Privilege::Select, Privilege::Index])
+        }
         Command::ShowGraphs
         | Command::ShowRanges(_)
         | Command::ShowIndexes(_)
+        | Command::ShowEdgeIndexes(_)
         | Command::ShowProjections(_)
         | Command::SetGraph(_) => privileges.push(Privilege::Select),
         Command::ResetGraph => (),
@@ -198,7 +204,7 @@ pub(super) fn privileges(session: &SessionContext, command: &Command) -> Vec<Req
             for clause in &program.clauses {
                 let privilege = match clause {
                     Clause::Match { .. } => Privilege::Select,
-                    Clause::Merge(_) => {
+                    Clause::Merge(_) | Clause::MergeEdge { .. } => {
                         if !privileges.contains(&Privilege::Select) {
                             privileges.push(Privilege::Select);
                         }
@@ -232,9 +238,21 @@ pub(super) fn privileges(session: &SessionContext, command: &Command) -> Vec<Req
 pub(super) fn columns(command: &Command) -> Vec<Column> {
     let names: &[&str] = match command {
         Command::Analyze(_) => &["Statistics"],
+        Command::ShowRetirements(_) => &[
+            "Owner_id",
+            "Object_type",
+            "Status",
+            "Retired_scn",
+            "Oldest_scn",
+            "Batches",
+            "Retries",
+            "Last_error",
+        ],
         Command::ShowGraphs => &["Graph"],
         Command::ShowRanges(_) => &["Direction", "Property"],
-        Command::ShowIndexes(_) => &["Index_name", "Label", "Property", "Type", "Is_unique"],
+        Command::ShowIndexes(_) | Command::ShowEdgeIndexes(_) => {
+            &["Index_name", "Label", "Property", "Type", "Is_unique"]
+        }
         Command::ShowProjections(_) => &["Projection_name", "Element_type", "Label", "Properties"],
         Command::Program(p) => return program_columns(p),
         _ => return Vec::new(),
@@ -260,9 +278,9 @@ fn program_columns(program: &Program) -> Vec<Column> {
         .flat_map(|projection| &projection.items)
         .map(|(expression, name)| {
             let column_type = match expression {
-                Expression::Cast(_, Cast::String) | Expression::ElementId(_) => {
-                    ColumnType::VarString
-                }
+                Expression::Cast(_, Cast::String)
+                | Expression::ElementId(_)
+                | Expression::PathElementId(..) => ColumnType::VarString,
                 Expression::Count(_)
                 | Expression::CountDistinct(_)
                 | Expression::Cast(_, Cast::Int64)
@@ -660,7 +678,7 @@ pub(super) fn execute(
                 let _guard;
                 if txn.isolation == IsolationLevel::Serializable
                     && txn.txn_id != 0
-                    && matches!(&command, Command::Program(p) if p.clauses.iter().any(|c|matches!(c,Clause::Match{..}|Clause::Merge(_))))
+                    && matches!(&command, Command::Program(p) if p.clauses.iter().any(|c|matches!(c,Clause::Match{..}|Clause::Merge(_) | Clause::MergeEdge{..})))
                 {
                     db.acquire_table_shared(txn.txn_id, descriptor.id)?;
                     let (view, guard) = db.session_statement_view_with_guard(
@@ -674,6 +692,10 @@ pub(super) fn execute(
                 }
                 let mut store = storage::GraphStore::new(db, descriptor, txn)?;
                 match command {
+                    Command::ShowRetirements(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        columns: columns(&command),
+                        rows: store.retirement_rows(),
+                    })),
                     Command::ShowRanges(_) => Ok(QueryResponse::ResultSet(ResultSet {
                         columns: columns(&command),
                         rows: store.published_ranges(),
@@ -682,9 +704,16 @@ pub(super) fn execute(
                         columns: columns(&command),
                         rows: vec![vec![store.analyze_graph()?]],
                     })),
-                    Command::ShowIndexes(_) | Command::ShowProjections(_) => {
-                        let rows =
-                            store.published_objects(matches!(command, Command::ShowIndexes(_)))?;
+                    Command::ShowIndexes(_)
+                    | Command::ShowEdgeIndexes(_)
+                    | Command::ShowProjections(_) => {
+                        let rows = store.published_objects(
+                            matches!(
+                                command,
+                                Command::ShowIndexes(_) | Command::ShowEdgeIndexes(_)
+                            ),
+                            matches!(command, Command::ShowEdgeIndexes(_)),
+                        )?;
                         Ok(QueryResponse::ResultSet(ResultSet {
                             columns: columns(&command),
                             rows,

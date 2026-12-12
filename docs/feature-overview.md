@@ -65,7 +65,7 @@ wodenbase also offers a PostgreSQL 18-style `INSERT|UPDATE|DELETE ... RETURNING`
 - `FOR UPDATE`, `FOR SHARE`, NOWAIT, SKIP LOCKED.
 - `EXPLAIN` in TRADITIONAL/JSON/TREE formats, `EXPLAIN ANALYZE`, DML EXPLAIN, `EXPLAIN FOR CONNECTION`, and `EXPLAIN TABLE`.
 - `TABLESAMPLE` supports page/row percentage sampling and bounded row-count samples, with prepared inputs and `REPEATABLE`. Exact ROWS sampling is block-balanced rather than globally uniform. See [sampling semantics](statement/query/select.md#table-sampling).
-- [Property graphs](graph-rag.md) use the same connection and transaction as SQL. GQL supports unique-key node merges, JSON batches, bounded weighted paths and grouped aggregates. A graph table can use an independent SQL query as its seed source. `SHOW GRAPHS` lists graphs in the current database. `GRAPH_TABLE` exposes read-only graph results to SQL joins, CTEs and hybrid retrieval. Graph writes require session binary logging to be off.
+- [Property graphs](graph-rag.md) use the same connection and transaction as SQL. GQL supports unique-key node and edge merges, JSON batches, per-input limits, bounded multi-step weighted paths and grouped aggregates. A graph table can use an independent SQL query as its seed source. `SHOW GRAPHS` lists graphs in the current database. `GRAPH_TABLE` exposes read-only graph results to SQL joins, CTEs and hybrid retrieval. Graph writes require session binary logging to be off.
 
 ## 3. Data Types and Retrieval
 

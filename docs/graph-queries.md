@@ -22,8 +22,8 @@ SHOW GRAPH INDEXES ON routes;
 Replaying the batch updates the three existing stations. `MERGE` requires
 `SELECT` and `INSERT`, plus `UPDATE` for `SET`. Supply exactly one label and
 all properties of a published unique index in any order. Each value must be
-non-null and match its declared type. Only list and JSON inputs may precede
-`MERGE`. The optional `SET` assigns non-key properties. Use explicit replacement
+non-null and match its declared type. Only list and JSON inputs may precede a
+node `MERGE`. The optional `SET` assigns non-key properties. Use explicit replacement
 values for retryable requests.
 
 The executor locks the unique key and checks the current committed state
@@ -39,6 +39,32 @@ from uniqueness checks. Strings use UTF-8 byte order with escaped zero bytes
 and two-byte terminators. Signed integers occupy eight bytes. The total
 encoded key limit is 512 bytes. `SHOW GRAPH INDEXES` returns parallel JSON
 arrays as text in `Property` and `Type` for a composite key.
+
+## Merge an edge between bound nodes
+
+```sql
+CREATE UNIQUE GRAPH INDEX service_key ON routes EDGE LABEL SERVICE (code STRING);
+MATCH (a:Station {network:7,code:'A'}), (b:Station {network:7,code:'B'})
+MERGE (a)-[s:SERVICE {code:'local'}]->(b)
+SET s.minutes=4 RETURN ELEMENT_ID(s);
+SHOW GRAPH EDGE INDEXES ON routes;
+```
+
+Repeat the `MATCH ... MERGE` statement to update the same edge. The key includes
+the label, directed or undirected kind, both endpoints and the typed properties.
+Reversing a directed edge creates a separate scope. An undirected edge has the
+same key in either order. Distinct service codes permit parallel edges.
+The property portion is limited to 495 encoded bytes, leaving 17 bytes for
+the kind and endpoints. Null or incomplete keys remain outside the constraint
+on ordinary writes. `MERGE` requires every component and rejects nulls.
+
+Bind both endpoints using mandatory `MATCH`. A missing endpoint produces no
+match. Use one directed or undirected step with one label. An optional
+`SET` can change other properties of the merged edge. Index creation checks
+existing edges and replays concurrent changes before publication. Property
+and label changes, explicit edge deletion and `DETACH DELETE` maintain the
+constraint in the same transaction. Use `DROP GRAPH INDEX service_key ON routes`
+to remove it. Create edge constraints after offline import.
 
 ## Rank bounded paths
 
@@ -74,8 +100,24 @@ For a reachability set, project only distinct endpoint IDs. In the example,
 returns the IDs of B and C once each. Eligible walks can eliminate duplicate
 endpoints before reading their properties.
 
-Weighted and counted forms support a single edge pattern with up to 16 hops
-and a literal count of 1 through 64. Every matching edge examined by a
+For multiple steps add the explicit `PATH` keyword after the repetition mode.
+
+```sql
+MATCH p = CHEAPEST 2 BY minutes ACYCLIC PATH
+  (:Station {code:'A'})-[:LINK]->{0,1}(via)-[:LINK]->(:Station {code:'C'})
+RETURN PATH_NODE_ID(p,0) AS origin, PATH_EDGE_ID(p,-1) AS final_edge,
+       CAST(PATH_COST(p) AS INT64) AS minutes ORDER BY minutes;
+```
+
+Both routes qualify. Each segment has its own lower and upper bounds.
+Repetition checks, costs and ranking span the entire path. Segmented ranking
+enumerates eligible prefixes and can require more memory than a single step.
+The two ID functions return strings using zero-based positions. Negative
+positions count from the end. An absent path, null position or out-of-range
+position produces SQL NULL. A zero-hop path contains one node and no edges.
+
+The sum of upper bounds is at most 16 hops. The literal rank count ranges
+from 1 through 64. Every matching edge examined by a
 weighted expansion needs a finite, nonnegative numeric property. Missing,
 null, invalid and overflowing costs raise errors. Integer sums use checked
 unsigned 64-bit addition. A floating weight switches the sum to double
@@ -123,6 +165,29 @@ materialized under the query budget. Limit it early for expensive searches.
 Outer references, locking reads, nested graph scans, historical table reads,
 `SQL_CALC_FOUND_ROWS` and wildcard columns are unsupported.
 
+Column references use the exact projected name, even for an empty seed set.
+An unknown fixed field is an error. Dynamic JSON records still yield null for
+a missing field. Integer and finite floating values become numbers. Exact
+decimals and temporal values become text, preserving decimal scale and using
+UTC for timestamps. Byte strings require valid UTF-8. Spatial values, vectors
+and nested JSON values are unsupported.
+
+```sql
+SELECT pos, destination FROM GRAPH_TABLE(routes
+  FOR s IN TABLE (SELECT pos, station FROM requests ORDER BY pos LIMIT 3)
+  MATCH (:Station {network:7, code:s.station})-[:LINK]->(n:Station)
+  RETURN CAST(s.pos AS INT64) AS pos, CAST(n.code AS STRING) AS destination
+  ORDER BY destination LIMIT 1 PER INPUT
+) AS g ORDER BY pos;
+```
+
+This returns B, C and B in request order. `LIMIT k PER INPUT` partitions by
+the position of each input, including repeated values. Use exactly one leading
+list, JSON or TABLE input followed by matching clauses and an ordered return
+without grouping or DISTINCT. Use secondary sort keys to resolve ties.
+Candidates for one input may need to be materialized under the query budget.
+The SQL window form remains available for offsets and other partitions.
+
 The caller needs read access to the graph and every seed relation. Bind
 parameter markers in textual order, including any inside the seed query.
 The [vector search example](../examples/graph-rag/table-seeds.sql) uses
@@ -143,6 +208,9 @@ SELECT code FROM GRAPH_TABLE(routes
 returns a JSON summary. Each node label and the overall population have
 counts of non-null values, distinct values, maximum frequency, and degree
 histograms for incoming, outgoing, undirected and either-direction traversals.
+The `edge_labels` field retains up to 128 labels per population with counts
+in outgoing, incoming, undirected and either-direction order. Multi-label
+edges contribute once to each applicable label and once to the total.
 Buckets cover 0, 1, 2–3, 4–7 and successively doubled intervals through
 32768 and above. Analysis uses the query memory and traversal budgets.
 For literal equality estimates the planner retains up to eight frequent
@@ -156,8 +224,17 @@ seed and output rows, property probes, cache and projection hits, overlay
 batches, edges examined, filter seeks and fallbacks, memory reservations and
 the query peak observed during materialization. Instrumented expansions
 report input and output counts by step and local depth. Some specialized
-shortcuts report only aggregate work. At most eight index names and 64 hop
-entries are retained. Check `truncated` before relying on either list.
+shortcuts report only aggregate work. `algorithms` records selected execution
+paths. `row_goal` is the requested SQL limit including offset. Check
+`bounded_scans` to see whether early termination was enabled. At most eight
+index names, 16 algorithms and 64 hop entries are retained. Check
+`truncated` before relying on these lists.
+
+`SHOW GRAPH RETIREMENTS ON routes` requires `SELECT` and `INDEX`. It returns
+one row per queued retirement, including the retirement and oldest active
+snapshot SCNs, completed batch count, retry count and pending error code.
+A worker may temporarily remove a job while processing it. Counters are local
+to the current process. `WAITING_FOR_SNAPSHOT` protects past readers.
 
 ## Copy a logical graph
 
@@ -173,9 +250,10 @@ python3 scripts/graph_snapshot.py verify /tmp/mydb/routes-copy/routes.json
 python3 scripts/graph_snapshot.py restore /tmp/mydb/routes-copy/routes.json --port 4837 --graph routes_copy
 ```
 
-Export reads a repeatable-read snapshot. Version 1 stores nodes, labels,
-scalar properties, edge endpoints and direction, index definitions, ranges
-and projections with counts and a SHA-256 checksum. Parallel edges and
+Export reads a repeatable-read snapshot. Logical archive version 2 stores nodes,
+labels, scalar properties, edge endpoints and direction, separate node and edge
+index definitions, ranges and projections with counts and a SHA-256 checksum.
+The tool requires archive version 2. Re-export a version 1 source before use. Parallel edges and
 self-loops survive the copy. Restore assigns new element IDs and uses a
 source-to-target ID map. Compare graphs by business keys. The tool rejects
 existing output files, existing target graphs, unknown versions and damaged

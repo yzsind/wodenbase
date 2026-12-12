@@ -23,6 +23,8 @@ pub(in crate::engine::executor) struct GraphRuntime {
     pub query_peak_bytes: usize,
     pub graph_reserved_bytes: usize,
     pub indexes: Vec<String>,
+    pub algorithms: Vec<&'static str>,
+    pub row_goal: Option<usize>,
     pub hops: Vec<Hop>,
     pub truncated: bool,
     #[serde(skip)]
@@ -42,6 +44,16 @@ pub(in crate::engine::executor) struct Hop {
 }
 
 impl GraphRuntime {
+    pub(super) fn algorithm(&mut self, name: &'static str) {
+        if !self.algorithms.contains(&name) {
+            if self.algorithms.len() < 16 {
+                self.algorithms.push(name);
+            } else {
+                self.truncated = true;
+            }
+        }
+    }
+
     pub(super) fn index(&mut self, name: &str) {
         if !self.indexes.iter().any(|n| n == name) {
             if self.indexes.len() < 8 {
@@ -94,7 +106,15 @@ impl GraphRuntime {
     }
 
     pub(in crate::engine::executor) fn merge(&mut self, other: Self) {
+        if self.scans == 0 {
+            self.row_goal = other.row_goal;
+        } else if other.scans != 0 && other.row_goal != self.row_goal {
+            self.row_goal = None;
+        }
         self.scans += other.scans;
+        for name in other.algorithms {
+            self.algorithm(name);
+        }
         self.source_rows += other.source_rows;
         self.edges_examined += other.edges_examined;
         self.index_probes += other.index_probes;
@@ -124,6 +144,10 @@ impl GraphRuntime {
         use std::fmt::Write;
         let mut out=format!(" [graph rows={} edges={} indexes={:?} probes={} cache_hits={} labels={} scans={} projections={} delta_batches={} filter_seeks={} filter_fallbacks={} bounded={} seeds={} reserved={} query_peak={}",
             self.source_rows,self.edges_examined,self.indexes,self.index_probes,self.index_cache_hits,self.label_scans,self.node_scans,self.projection_hits,self.delta_batches,self.sql_filter_seeks,self.sql_filter_fallbacks,self.bounded_scans,self.seed_rows,self.graph_reserved_bytes,self.query_peak_bytes);
+        let _ = write!(out, " algorithms={:?}", self.algorithms);
+        if let Some(goal) = self.row_goal {
+            let _ = write!(out, " row_goal={goal}");
+        }
         for h in &self.hops {
             let _ = write!(
                 out,

@@ -11,7 +11,8 @@ import re
 import tempfile
 
 FORMAT = "wodenbase.property-graph"
-VERSION = 1
+VERSION = 2
+COLLECTIONS = ("nodes", "edges", "indexes", "edge_indexes", "projections", "ranges")
 
 
 def encoded(obj):
@@ -54,12 +55,13 @@ def index_columns(prop, kind):
 
 
 def validate(data):
-    require(isinstance(data, dict) and set(data) == {"format", "version", "graph", "nodes", "edges", "indexes", "projections", "ranges"},
-            "invalid graph archive fields")
-    require(data["format"] == FORMAT and type(data["version"]) is int and data["version"] == VERSION,
+    require(isinstance(data, dict) and data.get("format") == FORMAT
+            and type(data.get("version")) is int and data["version"] == VERSION,
             "unsupported graph archive format or version")
+    require(set(data) == {"format", "version", "graph", *COLLECTIONS},
+            "invalid graph archive fields")
     graph_name(data["graph"])
-    for key in ("nodes", "edges", "indexes", "projections", "ranges"):
+    for key in COLLECTIONS:
         require(isinstance(data[key], list), "invalid " + key)
     nodes, seen = set(), set()
     for kind in ("nodes", "edges"):
@@ -86,12 +88,17 @@ def validate(data):
                 require(value is None or isinstance(value, (bool, str)) or
                         type(value) is int and -(2**63) <= value < 2**64 or
                         type(value) is float and math.isfinite(value), "invalid graph scalar")
-    for obj in data["indexes"]:
-        require(isinstance(obj, list) and len(obj) == 5
-                and type(obj[4]) is int and obj[4] in (0, 1), "invalid property index")
-        index_columns(obj[2], obj[3])
-        for name in obj[:2]:
-            identifier(name)
+    indexes = set()
+    for collection in ("indexes", "edge_indexes"):
+        for obj in data[collection]:
+            require(isinstance(obj, list) and len(obj) == 5
+                    and type(obj[4]) is int and obj[4] in (0, 1), "invalid property index")
+            require(collection == "indexes" or obj[4] == 1, "edge index must be unique")
+            index_columns(obj[2], obj[3])
+            for name in obj[:2]:
+                identifier(name)
+            require(obj[0] not in indexes, "duplicate property index")
+            indexes.add(obj[0])
     seen_ranges = set()
     for obj in data["ranges"]:
         require(isinstance(obj, list) and len(obj) == 2 and obj[0] in ("IN", "OUT"),
@@ -108,7 +115,7 @@ def validate(data):
 
 def pack(data):
     validate(data)
-    counts = {k: len(data[k]) for k in ("nodes", "edges", "indexes", "ranges", "projections")}
+    counts = {k: len(data[k]) for k in COLLECTIONS}
     return {"sha256": hashlib.sha256(encoded(data)).hexdigest(), "counts": counts, "data": data}
 
 
@@ -145,6 +152,8 @@ def snapshot(db, name, limit):
         try:
             cur.execute("SHOW GRAPH INDEXES ON " + graph)
             data["indexes"] = [list(row) for row in cur.fetchall()]
+            cur.execute("SHOW GRAPH EDGE INDEXES ON " + graph)
+            data["edge_indexes"] = [list(row) for row in cur.fetchall()]
             cur.execute("SHOW GRAPH RANGE INDEXES ON " + graph)
             data["ranges"] = [list(row) for row in cur.fetchall()]
             cur.execute("SHOW GRAPH PROJECTIONS ON " + graph)
@@ -195,10 +204,11 @@ def restore(db, name, data):
         cur.execute("SESSION SET GRAPH " + graph)
         # DDL requires autocommit. Define constraints on the new empty graph
         # before starting the single data transaction.
-        for key, label, prop, kind, unique in data["indexes"]:
-            cur.execute("CREATE " + ("UNIQUE " if unique else "") + "GRAPH INDEX " +
-                        identifier(key) + " ON " + graph + " NODE LABEL " + identifier(label) +
-                        " (" + index_columns(prop, kind) + ")")
+        for collection, element in (("indexes", "NODE"), ("edge_indexes", "EDGE")):
+            for key, label, prop, kind, unique in data[collection]:
+                cur.execute("CREATE " + ("UNIQUE " if unique else "") + "GRAPH INDEX " +
+                            identifier(key) + " ON " + graph + " " + element + " LABEL " +
+                            identifier(label) + " (" + index_columns(prop, kind) + ")")
         for direction, prop in data["ranges"]:
             cur.execute("CREATE GRAPH RANGE INDEX ON " + graph + " EDGE " + direction +
                         " (" + identifier(prop) + ")")

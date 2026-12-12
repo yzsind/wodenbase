@@ -1,5 +1,6 @@
 pub(super) mod bulk;
 pub(super) mod edge_range;
+mod limited;
 mod online;
 mod ordered;
 mod packed;
@@ -21,7 +22,7 @@ use smallvec::{smallvec, SmallVec};
 const ADJ_OUT: &str = "g_adj_out";
 const ADJ_IN: &str = "g_adj_in";
 const PROJECTION_BLOCK: &str = "g_projection_block";
-const MAX_KEY_BYTES: usize = 512;
+pub(super) const MAX_KEY_BYTES: usize = 512;
 pub(super) const MAX_EDGES: usize = 1_000_000;
 const MAX_INLINE_EDGES: usize = 128;
 const MAX_ORDERED_ROOTS: usize = 1024;
@@ -836,8 +837,11 @@ pub(super) struct GraphStore<'a> {
     projected_values: AhHashMap<RowId, Json>,
     projection_charge: super::super::mem_budget::ScopedCharge,
     read_definitions: Option<Arc<[Definition]>>,
+    write_definitions: Option<Arc<[Definition]>>,
+    write_projections: Option<Arc<[(u64, crate::graph::ReadProjection)]>>,
     edge_label_codes: parking_lot::RwLock<AhHashMap<String, u64>>,
     edges_examined: usize,
+    shared_edges: Option<Arc<std::sync::atomic::AtomicUsize>>,
     charge: super::super::mem_budget::ScopedCharge,
 }
 
@@ -1014,7 +1018,10 @@ impl<'a> GraphStore<'a> {
             ));
         }
         let name = table.qualified_name();
-        let share_read_snapshot = !txn.historical
+        // The current-read sentinel is not a snapshot identity. Reusing it
+        // across statements can pair stale keys/adjacency with new heap rows.
+        let share_read_snapshot = txn.snapshot_scn != u64::MAX
+            && !txn.historical
             && !txn.dirty_read
             && (txn.txn_id == 0 || (txn.read_only && db.transaction_is_read_only(txn.txn_id)));
         Ok(Self {
@@ -1035,8 +1042,11 @@ impl<'a> GraphStore<'a> {
                 super::super::mem_budget::current_budget(),
             ),
             read_definitions: None,
+            write_definitions: None,
+            write_projections: None,
             edge_label_codes: Default::default(),
             edges_examined: 0,
+            shared_edges: None,
             charge: super::super::mem_budget::ScopedCharge::for_budget(
                 super::super::mem_budget::current_budget(),
             ),
@@ -1123,12 +1133,48 @@ impl<'a> GraphStore<'a> {
         }
     }
 
+    pub(super) fn algorithm(&mut self, name: &'static str) {
+        if let Some(t) = &mut self.trace {
+            t.algorithm(name);
+        }
+    }
+
+    pub(super) fn share_edge_budget(&mut self) {
+        self.shared_edges = Some(Arc::new(std::sync::atomic::AtomicUsize::new(
+            MAX_EDGES.saturating_sub(self.edges_examined),
+        )));
+    }
+
+    pub(super) fn finish_parallel_step(&mut self) {
+        self.shared_edges = None;
+    }
+
+    // Reserve a batch before expanding it. Parent accounting on join is
+    // cumulative and does not debit the same candidates a second time.
+    fn claim_edges(&self, n: usize) -> Result<(), QueryError> {
+        if let Some(remaining) = &self.shared_edges {
+            remaining
+                .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |left| {
+                    left.checked_sub(n)
+                })
+                .map_err(|_| {
+                    // The entire traversal is going to fail. Stop sibling
+                    // readers on their next nonempty batch as well.
+                    remaining.store(0, AtomicOrdering::Relaxed);
+                    invalid("GQL adjacency examination limit exceeded")
+                })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn worker_profile(
         &self,
     ) -> impl FnOnce(&mut GraphStore<'_>) -> Result<(), QueryError> + Send + use<> {
         let counters = self.profile.counters.clone();
         let tracing = self.trace.is_some();
+        let shared_edges = self.shared_edges.clone();
         move |worker| {
+            worker.shared_edges = shared_edges;
             worker.profile.counters = counters;
             worker.profile.log = false;
             if tracing {
@@ -2282,6 +2328,9 @@ impl<'a> GraphStore<'a> {
             return Err(crate::storage::lock_would_block_error());
         }
         if let Some(label) = labels.first() {
+            if self.share_read_snapshot {
+                return Ok((self.labeled_nodes(label, usize::MAX)?, Some(0), false));
+            }
             if let Some(t) = &mut self.trace {
                 t.label_scans += 1;
             }
@@ -2595,6 +2644,7 @@ impl<'a> GraphStore<'a> {
                            found: &mut AhHashMap<u64, (usize, Vec<LabeledNeighbor>)>,
                            examined: &mut usize|
              -> Result<(), QueryError> {
+                self.claim_edges(entries.len())?;
                 *examined += entries.len();
                 if *examined > remaining {
                     return Err(too_many());
@@ -2695,11 +2745,15 @@ impl<'a> GraphStore<'a> {
                 }
             }
         }
+        let physical = examined;
         let examined: usize = anchors
             .iter()
             .filter_map(|id| found.get(id))
             .map(|(count, _)| *count)
             .sum();
+        if examined > physical {
+            self.claim_edges(examined - physical)?;
+        }
         if examined > remaining {
             return Err(too_many());
         }
@@ -2787,6 +2841,7 @@ impl<'a> GraphStore<'a> {
     }
 
     pub fn account_adjacency_batch(&mut self, batch: &AdjacentBatch) -> Result<(), QueryError> {
+        self.claim_edges(batch.examined)?;
         if batch.examined > MAX_EDGES - self.edges_examined {
             return Err(invalid("GQL adjacency examination limit exceeded"));
         }
@@ -2902,6 +2957,7 @@ impl<'a> GraphStore<'a> {
                 c.edge_candidates
                     .fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            self.claim_edges(entries.len())?;
             self.edges_examined += entries.len();
             if self.edges_examined > MAX_EDGES {
                 return Err(invalid("GQL adjacency examination limit exceeded"));
@@ -2970,12 +3026,22 @@ impl<'a> GraphStore<'a> {
 
     pub fn insert_edge(
         &mut self,
-        mut src: ElementRef,
-        mut dst: ElementRef,
+        src: ElementRef,
+        dst: ElementRef,
         direction: Direction,
         labels: &[String],
         props: Map<String, Json>,
     ) -> Result<ElementRef, QueryError> {
+        let (role, src, dst) = self.lock_endpoints(src, dst, direction)?;
+        self.insert_locked_edge(role, src, dst, labels, props)
+    }
+
+    fn lock_endpoints(
+        &mut self,
+        mut src: ElementRef,
+        mut dst: ElementRef,
+        direction: Direction,
+    ) -> Result<(u64, u64, u64), QueryError> {
         if !src.node() || !dst.node() {
             return Err(invalid("An edge endpoint must be a node"));
         }
@@ -2998,6 +3064,17 @@ impl<'a> GraphStore<'a> {
         } else {
             DIRECTED
         };
+        Ok((role, src.id, dst.id))
+    }
+
+    fn insert_locked_edge(
+        &mut self,
+        role: u64,
+        src: u64,
+        dst: u64,
+        labels: &[String],
+        props: Map<String, Json>,
+    ) -> Result<ElementRef, QueryError> {
         let mut names: SmallVec<[&str; 4]> = labels.iter().map(String::as_str).collect();
         names.sort_unstable();
         names.dedup();
@@ -3009,8 +3086,8 @@ impl<'a> GraphStore<'a> {
         let entry = self.insert_row(vec![
             Value::Null,
             Value::UInt(role),
-            Value::UInt(src.id),
-            Value::UInt(dst.id),
+            Value::UInt(src),
+            Value::UInt(dst),
             Value::Null,
             if props.is_empty() {
                 Value::Null
@@ -3019,6 +3096,7 @@ impl<'a> GraphStore<'a> {
             },
             encode_edge_label_codes(&codes),
         ])?;
+        self.sync_public_properties(entry, false)?;
         self.sync_public_projections(entry, false)?;
         self.capture_element(entry);
         Ok(entry)
@@ -3156,6 +3234,7 @@ impl<'a> GraphStore<'a> {
                     updated[LABELS] = encoded.clone();
                     Ok(updated)
                 })?;
+            self.sync_property_change(entry, false, Some((key, label)))?;
             self.sync_changed_projections(entry, key, label)?;
             self.capture_element(entry);
             return Ok(());
@@ -3228,8 +3307,8 @@ impl<'a> GraphStore<'a> {
         if element(&record)? != entry {
             return Ok(false);
         }
+        self.sync_public_properties(entry, true)?;
         if entry.node() {
-            self.sync_public_properties(entry, true)?;
             let mut edges = HashSet::new();
             for (index, field) in [(ADJ_OUT, A), (ADJ_IN, B)] {
                 for role in [DIRECTED, UNDIRECTED] {
@@ -3291,6 +3370,7 @@ impl<'a> GraphStore<'a> {
             edge.row,
             crate::storage::LockMode::Exclusive,
         )?;
+        self.sync_public_properties(edge, true)?;
         self.sync_public_projections(edge, true)?;
         self.delete_row(edge.row)?;
         self.capture_element(edge);
@@ -3311,7 +3391,9 @@ impl<'a> GraphStore<'a> {
         if crate::storage::lock_waits_nonblocking() {
             return Err(crate::storage::lock_would_block_error());
         }
-        let definitions = Arc::<[Definition]>::from(self.definitions_at(self.txn)?);
+        let mut definitions = self.definitions_at(self.txn)?;
+        definitions.retain(|d| !d.spec.edge);
+        let definitions = Arc::<[Definition]>::from(definitions);
         let bytes = std::mem::size_of_val(definitions.as_ref())
             + definitions
                 .iter()
@@ -3400,6 +3482,7 @@ impl<'a> GraphStore<'a> {
     pub(super) fn published_objects(
         &mut self,
         indexes: bool,
+        edges: bool,
     ) -> Result<Vec<Vec<Value>>, QueryError> {
         let role = if indexes { INDEX } else { DEFINITION };
         let mut rows = Vec::new();
@@ -3421,7 +3504,7 @@ impl<'a> GraphStore<'a> {
             let fields = if indexes {
                 let d =
                     decode_property_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
-                if d.state != ObjectState::Public {
+                if d.state != ObjectState::Public || d.spec.edge != edges {
                     continue;
                 }
                 let type_name = |kind| match kind {

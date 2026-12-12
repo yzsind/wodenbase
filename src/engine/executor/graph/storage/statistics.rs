@@ -83,6 +83,8 @@ struct Label {
     undirected: Degree,
     either: Degree,
     properties: BTreeMap<String, Property>,
+    // Out, in, undirected, either. Capped independently per source label.
+    edge_labels: BTreeMap<String, [u64; 4]>,
 }
 
 #[derive(Serialize)]
@@ -120,11 +122,53 @@ impl Statistics {
                 estimate *= p.matches(expr, atoms) / label.nodes.max(1) as f64;
             }
         }
+        if let Some(Expression::In(needle, list)) = &element.predicate {
+            if let Expression::Property(name, key) = needle.as_ref() {
+                if element.variable.as_ref() == Some(name) {
+                    if let Some(p) = label.properties.get(key) {
+                        let matching = list.iter().map(|expr| p.matches(expr, atoms)).sum::<f64>();
+                        estimate = estimate.min(matching);
+                    }
+                }
+            }
+        }
         estimate.max(1.)
     }
 
-    pub(crate) fn fanout(&self, element: &crate::graph::Element, direction: Direction) -> f64 {
+    pub(crate) fn key_rows(
+        &self,
+        element: &crate::graph::Element,
+        key: &str,
+        values: &[Expr],
+    ) -> Option<f64> {
+        let property = self.label(element)?.properties.get(key)?;
+        Some(
+            values
+                .iter()
+                .map(|v| property.matches(&Expression::Atom(0), std::slice::from_ref(v)))
+                .sum::<f64>()
+                .max(1.),
+        )
+    }
+    pub(crate) fn fanout(&self, element: &crate::graph::Element, step: &crate::graph::Step) -> f64 {
+        let direction = step.direction;
         let label = self.label(element).unwrap_or(&self.all);
+        let slot = match direction {
+            Direction::Out => 0,
+            Direction::In => 1,
+            Direction::Undirected => 2,
+            Direction::Either => 3,
+        };
+        if let Some(total) = step
+            .edge
+            .labels
+            .iter()
+            .filter_map(|key| label.edge_labels.get(key))
+            .map(|counts| counts[slot])
+            .min()
+        {
+            return total as f64 / label.nodes.max(1) as f64;
+        }
         let degree = match direction {
             Direction::In => &label.incoming,
             Direction::Out => &label.outgoing,
@@ -183,6 +227,7 @@ impl Accumulator {
         store: &mut GraphStore<'_>,
         props: &Map<String, Json>,
         degrees: [usize; 4],
+        edges: &[(String, [u64; 4])],
         retained: &mut usize,
     ) -> Result<(), QueryError> {
         let [out, incoming, undirected, either] = degrees;
@@ -191,6 +236,27 @@ impl Accumulator {
         self.summary.incoming.record(incoming);
         self.summary.undirected.record(undirected);
         self.summary.either.record(either);
+        for (key, counts) in edges {
+            if !self.summary.edge_labels.contains_key(key) {
+                if self.summary.edge_labels.len() >= 128 {
+                    continue;
+                }
+                let bytes = 192 + key.len();
+                store.charge(bytes)?;
+                *retained += bytes;
+                self.summary.edge_labels.insert(key.clone(), [0; 4]);
+            }
+            for (sum, count) in self
+                .summary
+                .edge_labels
+                .get_mut(key)
+                .unwrap()
+                .iter_mut()
+                .zip(counts)
+            {
+                *sum += count;
+            }
+        }
         for (name, value) in props.iter().filter(|(_, v)| !v.is_null()) {
             if !self.frequency.contains_key(name) {
                 store.charge(768 + 2 * name.len())?;
@@ -218,6 +284,81 @@ impl Accumulator {
 }
 
 impl GraphStore<'_> {
+    // Count labels directly from the MVCC adjacency keys. The per-node
+    // set removes duplicate roles/labels for total degrees and self-loops.
+    fn analyze_degrees(
+        &mut self,
+        id: u64,
+        undirected_edges: &mut u64,
+    ) -> Result<([usize; 4], Vec<(String, [u64; 4])>), QueryError> {
+        let mut counts = [0usize; 4];
+        let mut labels = ah_hash_map::<u64, [u64; 4]>();
+        let mut scratch = super::super::super::mem_budget::ScopedCharge::new(0);
+        for &(name, role) in adjacency_probes(Direction::Either) {
+            let incoming = name == ADJ_IN;
+            let slot = if role == UNDIRECTED {
+                2
+            } else {
+                usize::from(incoming)
+            };
+            let bound = Some(IndexBound {
+                key: IndexKey(smallvec![KeyPart::UInt(role), KeyPart::UInt(id)]),
+                inclusive: true,
+            });
+            let mut cursor = self.db.range_index_snapshot_cursor(
+                &self.table,
+                self.index(name),
+                bound.clone(),
+                bound,
+                self.txn,
+            )?;
+            let mut seen = ah_hash_set();
+            loop {
+                crate::engine::cancel::check_cancelled()?;
+                let (keys, page) = cursor.next_leaf_unsigned_chunk::<5>(256)?;
+                if keys.is_empty() {
+                    break;
+                }
+                self.add_worker_edges(keys.len())?;
+                let mask =
+                    self.index_visibility_mask(name, page, keys.iter().map(|(_, rid)| Ok(*rid)))?;
+                for (i, ([_, _, code, other, edge], rid)) in keys.into_iter().enumerate() {
+                    if let Some(visible) = &mask {
+                        if !visible[i] || !self.edge_has_label(rid, code)? {
+                            continue;
+                        }
+                    }
+                    let loop_back = incoming && id == other;
+                    if role == UNDIRECTED && loop_back {
+                        continue;
+                    }
+                    if seen.insert(edge) {
+                        scratch.add(40)?;
+                        counts[slot] += 1;
+                        counts[3] += usize::from(!loop_back);
+                        if role == UNDIRECTED && !incoming {
+                            *undirected_edges += 1;
+                        }
+                    }
+                    if code != 0 {
+                        if !labels.contains_key(&code) {
+                            scratch.add(128)?;
+                        }
+                        let item = labels.entry(code).or_default();
+                        item[slot] += 1;
+                        item[3] += u64::from(!loop_back);
+                    }
+                }
+            }
+        }
+        let mut names = Vec::with_capacity(labels.len());
+        for (code, counts) in labels {
+            names.push((self.edge_label_name(code)?, counts));
+        }
+        names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok((counts, names))
+    }
+
     pub(in crate::engine::executor::graph) fn analyze_graph(
         &mut self,
     ) -> Result<Value, QueryError> {
@@ -226,31 +367,47 @@ impl GraphStore<'_> {
         let mut undirected_edges = 0;
         let mut retained = 2048;
         self.charge(retained)?;
-        let (nodes, _, _) = self.node_candidates(&[], None)?;
-        for node in nodes {
+        let bound = Some(IndexBound {
+            key: IndexKey(smallvec![KeyPart::UInt(NODE)]),
+            inclusive: true,
+        });
+        let mut cursor = self.db.range_index_snapshot_cursor(
+            &self.table,
+            self.index("g_out"),
+            bound.clone(),
+            bound,
+            self.txn,
+        )?;
+        loop {
             crate::engine::cancel::check_cancelled()?;
-            let out = self.adjacent(node.id, Direction::Out)?.len();
-            let incoming = self.adjacent(node.id, Direction::In)?;
-            let loops = incoming.iter().filter(|e| e.node == node.id).count();
-            let undirected = self.adjacent(node.id, Direction::Undirected)?;
-            undirected_edges += undirected.iter().filter(|e| node.id <= e.node).count() as u64;
-            let degrees = [
-                out,
-                incoming.len(),
-                undirected.len(),
-                out + incoming.len() + undirected.len() - loops,
-            ];
-            let props = self.properties(node)?;
-            all.record(self, &props, degrees, &mut retained)?;
-            for (_, name) in self.node_labels(node, self.txn)? {
-                if !labels.contains_key(&name) {
-                    self.charge(2048 + name.len())?;
-                    retained += 2048 + name.len();
+            let (entries, _) = cursor.next_leaf_chunk(256)?;
+            if entries.is_empty() {
+                break;
+            }
+            for (_, rid) in entries {
+                let Some(row) = self.read_at(rid, self.txn)? else {
+                    continue;
+                };
+                let node = element(&row)?;
+                if !node.node() {
+                    continue;
                 }
-                labels
-                    .entry(name)
-                    .or_default()
-                    .record(self, &props, degrees, &mut retained)?;
+                let (degrees, edges) = self.analyze_degrees(node.id, &mut undirected_edges)?;
+                let props = payload(&row.values[PAYLOAD])?;
+                all.record(self, &props, degrees, &edges, &mut retained)?;
+                for (_, name) in self.node_labels(node, self.txn)? {
+                    if !labels.contains_key(&name) {
+                        self.charge(2048 + name.len())?;
+                        retained += 2048 + name.len();
+                    }
+                    labels.entry(name).or_default().record(
+                        self,
+                        &props,
+                        degrees,
+                        &edges,
+                        &mut retained,
+                    )?;
+                }
             }
         }
         self.charge(retained.saturating_mul(3))?;

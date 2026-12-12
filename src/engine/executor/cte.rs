@@ -4581,7 +4581,23 @@ fn subquery_references_cte(sub: &SubQuery, name: &str) -> bool {
     }
 }
 
+fn graph_seed_queries(select: &Select) -> impl Iterator<Item = &Select> {
+    select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|join| &join.table))
+        .filter_map(|table| table.graph_table.as_deref())
+        .flat_map(|source| &source.program.atoms)
+        .filter_map(|expr| match expr {
+            Expr::Subquery(q) => Some(q.as_ref()),
+            _ => None,
+        })
+}
+
 fn select_references_cte(select: &Select, name: &str) -> bool {
+    if graph_seed_queries(select).any(|seed| select_references_cte(seed, name)) {
+        return true;
+    }
     if select
         .from
         .iter()
@@ -8222,13 +8238,16 @@ fn collect_cte_aliases_stmt<'q>(
 }
 
 fn collect_cte_aliases_select(s: &Select, name: &str, out: &mut Vec<String>) {
+    for seed in graph_seed_queries(s) {
+        collect_cte_aliases_select(seed, name, out);
+    }
     for t in &s.from {
-        if t.name.eq_ignore_ascii_case(name) {
+        if t.graph_table.is_none() && t.name.eq_ignore_ascii_case(name) {
             out.push(t.alias.clone().unwrap_or_else(|| t.name.clone()));
         }
     }
     for j in &s.joins {
-        if j.table.name.eq_ignore_ascii_case(name) {
+        if j.table.graph_table.is_none() && j.table.name.eq_ignore_ascii_case(name) {
             out.push(
                 j.table
                     .alias
@@ -8315,6 +8334,9 @@ fn collect_used_stmt<'q>(
 }
 
 fn collect_used_select(s: &Select, aliases: &[String], used: &mut UsedCols) {
+    for seed in graph_seed_queries(s) {
+        collect_used_select(seed, aliases, used);
+    }
     for window in &s.named_windows {
         for expr in &window.partition_by {
             collect_used_expr(expr, aliases, used);
@@ -9040,17 +9062,19 @@ fn count_subquery_refs(sub: &SubQuery, name: &str) -> usize {
 }
 
 fn count_select_refs(select: &Select, name: &str) -> usize {
-    let mut n = 0;
+    let mut n = graph_seed_queries(select)
+        .map(|seed| count_select_refs(seed, name))
+        .sum::<usize>();
     if let Some(derived) = &select.derived {
         n += count_subquery_refs(derived, name);
     }
     for table in &select.from {
-        if table.name.eq_ignore_ascii_case(name) {
+        if table.graph_table.is_none() && table.name.eq_ignore_ascii_case(name) {
             n += 1;
         }
     }
     for join in &select.joins {
-        if join.table.name.eq_ignore_ascii_case(name) {
+        if join.table.graph_table.is_none() && join.table.name.eq_ignore_ascii_case(name) {
             n += 1;
         }
         if let Some(derived) = &join.derived {

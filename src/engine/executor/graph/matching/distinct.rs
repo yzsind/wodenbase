@@ -19,7 +19,7 @@ pub(super) fn targets<'p>(
         return Ok(None);
     }
     let clause = match program.clauses.as_slice() {
-        [clause] | [Clause::For(_, _), clause] => clause,
+        [clause] | [Clause::For(..) | Clause::ForJson(..) | Clause::ForTable(..), clause] => clause,
         _ => return Ok(None),
     };
     let Clause::Match {
