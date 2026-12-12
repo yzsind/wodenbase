@@ -5409,7 +5409,7 @@ pub(crate) fn describe_subquery_columns(
     }
 }
 
-pub(super) fn describe_select_columns(
+pub(crate) fn describe_select_columns(
     db: &Database,
     stmt: &Select,
 ) -> Result<Vec<Column>, QueryError> {

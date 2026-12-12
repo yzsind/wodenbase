@@ -15,6 +15,7 @@ pub(super) fn open(
 ) -> Result<GraphTableStream, QueryError> {
     let PhysicalPlan::GraphTableScan {
         source,
+        row_goal,
         descriptor,
         relation,
         columns,
@@ -24,8 +25,16 @@ pub(super) fn open(
     else {
         unreachable!("expected GraphTableScan");
     };
-    let (rows, charge) =
-        crate::engine::executor::graph::read_table(db, descriptor, &source.program, txn)?;
+    let (rows, charge) = crate::engine::executor::graph::read_table(
+        db,
+        descriptor,
+        &source.program,
+        txn,
+        filter.as_ref(),
+        columns,
+        row_goal.map(|g| g.resolve()),
+        crate::engine::executor::select::analyze_stats::plan_key(plan),
+    )?;
     Ok(GraphTableStream {
         rows: rows.into_iter(),
         metas: synthetic_plan_metas(relation, columns),

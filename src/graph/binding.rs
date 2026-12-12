@@ -27,7 +27,7 @@ fn validate_expr(scope: &Scope<'_>, expr: &Expression) -> Result<(), String> {
         _ => Err(format!("Invalid type for GQL variable '{name}'")),
     };
     match expr {
-        Expression::CountDistinct(expr) => validate_expr(scope, expr),
+        Expression::Reduce(_, expr) | Expression::CountDistinct(expr) => validate_expr(scope, expr),
         Expression::Count(arg) => arg
             .as_ref()
             .map_or(Ok(()), |expr| validate_expr(scope, expr)),
@@ -40,7 +40,7 @@ fn validate_expr(scope: &Scope<'_>, expr: &Expression) -> Result<(), String> {
         Expression::HasLabel(name, _) | Expression::ElementId(name) => {
             need(name, &[Kind::Node, Kind::Edge])
         }
-        Expression::PathLength(name) => need(name, &[Kind::Path]),
+        Expression::PathCost(name) | Expression::PathLength(name) => need(name, &[Kind::Path]),
         Expression::Cast(expr, _) | Expression::Not(expr) | Expression::IsNull(expr, _) => {
             validate_expr(scope, expr)
         }
@@ -92,6 +92,12 @@ fn element<'a>(
 fn pattern<'a>(scope: &mut Scope<'a>, pattern: &'a Pattern, insert: bool) -> Result<(), String> {
     element(scope, &pattern.start, Kind::Node, insert)?;
     for step in &pattern.steps {
+        if insert {
+            // The destination must exist before the edge can be constructed.
+            element(scope, &step.node, Kind::Node, true)?;
+            element(scope, &step.edge, Kind::Edge, true)?;
+            continue;
+        }
         if step.quantified {
             let mut inner = scope.clone();
             element(&mut inner, &step.edge, Kind::Edge, false)?;
@@ -113,6 +119,24 @@ pub(super) fn validate(program: &Program) -> Result<(), String> {
     let mut scope = Scope::new();
     for clause in &program.clauses {
         match clause {
+            Clause::ForTable(name, slot) => {
+                if !scope.is_empty()
+                    || !matches!(
+                        program.atoms.get(*slot),
+                        Some(crate::parser::Expr::Subquery(_))
+                    )
+                {
+                    return Err("Invalid GRAPH_TABLE seed SELECT".into());
+                }
+                declare(&mut scope, name, Kind::Input)?;
+            }
+            Clause::ForJson(name, input) => {
+                validate_expr(&scope, input)?;
+                if scope.contains_key(name.as_str()) {
+                    return Err(format!("Duplicate GQL binding '{name}'"));
+                }
+                declare(&mut scope, name, Kind::Input)?;
+            }
             Clause::For(name, values) => {
                 for expr in values {
                     validate_expr(&scope, expr)?;
@@ -134,6 +158,7 @@ pub(super) fn validate(program: &Program) -> Result<(), String> {
                     validate_expr(&scope, expr)?;
                 }
             }
+            Clause::Merge(node) => element(&mut scope, node, Kind::Node, true)?,
             Clause::Insert(patterns) => {
                 for item in patterns {
                     pattern(&mut scope, item, true)?;
@@ -171,9 +196,8 @@ pub(super) fn validate(program: &Program) -> Result<(), String> {
             {
                 continue;
             }
-            if projection.items.iter().any(|(item, _)| {
-                matches!(item, Expression::Count(_) | Expression::CountDistinct(_))
-            }) && !projection.items.iter().any(|(item, _)| item == expression)
+            if projection.items.iter().any(|(item, _)| item.is_aggregate())
+                && !projection.items.iter().any(|(item, _)| item == expression)
             {
                 return Err("Grouped ORDER BY requires a projected expression or alias".into());
             }

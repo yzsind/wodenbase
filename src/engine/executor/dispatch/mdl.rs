@@ -1867,6 +1867,21 @@ pub(in crate::engine::executor) fn collect_select_table_uses(
     out: &mut Vec<StatementTableUse>,
 ) {
     let locking = write || select.for_update;
+    // The relational seed SELECT has its own privileges and metadata locks,
+    // in addition to the explicitly named graph's database privilege.
+    for table in select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|j| &j.table))
+    {
+        if let Some(graph) = &table.graph_table {
+            for atom in &graph.program.atoms {
+                if let Expr::Subquery(query) = atom {
+                    collect_select_table_uses(query, false, cte_names, out);
+                }
+            }
+        }
+    }
     for table in &select.from {
         // For the primary inline-derived relation the TableRef name is its
         // query-local alias, not a catalog object. Its real base-table uses

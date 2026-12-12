@@ -192,6 +192,9 @@ pub(super) fn optional_weights<'p>(
     if !aggregate {
         return Ok(None);
     }
+    // Account for the endpoint map, input pairs, roots and output slots.
+    let mut scratch = super::super::super::mem_budget::ScopedCharge::new(0);
+    scratch.add(rows.len().saturating_mul(224))?;
     let mut counts = ah_hash_map::<(u64, u64), i64>();
     let mut origins = crate::util::fast_hash::ah_hash_set();
     let mut pairs = Vec::with_capacity(rows.len());
@@ -207,7 +210,7 @@ pub(super) fn optional_weights<'p>(
         origins.insert(src.id);
         counts.insert((src.id, dst.id), 0);
     }
-    store.charge(rows.len() * 72)?;
+    store.charge(rows.len().saturating_mul(std::mem::size_of::<i64>()))?;
     let bounds = store
         .adjacency_bounds(l.node.labels.first())?
         .unwrap_or_default();
@@ -215,26 +218,59 @@ pub(super) fn optional_weights<'p>(
     roots.sort_unstable();
     for batch in roots.chunks(128) {
         let links = store.labeled_adjacency(batch, l.direction, left, bounds)?;
-        let mut via = ah_hash_map::<u64, SmallVec<[u64; 1]>>();
+        let mut batch_charge = scratch.sibling();
+        // Each source appears in one links entry. Consecutive visits to
+        // the same (middle,source) contribute a weight, not another binding.
+        let mut via = ah_hash_map::<u64, SmallVec<[(u64, i64); 1]>>();
         for (root, edges) in links {
-            for edge in edges {
-                via.entry(edge.node).or_default().push(root);
+            for (i, edge) in edges.into_iter().enumerate() {
+                if i % 512 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                if !via.contains_key(&edge.node) {
+                    batch_charge.add(128)?;
+                }
+                let sources = via.entry(edge.node).or_default();
+                if let Some((_, weight)) = sources.last_mut().filter(|(id, _)| *id == root) {
+                    *weight += 1; // Bounded by MAX_EDGES.
+                } else {
+                    if sources.len() == sources.capacity() {
+                        batch_charge.add(sources.len() * 32)?;
+                    }
+                    sources.push((root, 1));
+                }
             }
         }
         let mut middle = via.keys().copied().collect::<Vec<_>>();
         middle.sort_unstable();
         for block in middle.chunks(512) {
-            let mut candidates = Vec::new();
-            let mut intersect = |mid, end| {
-                for &src in &via[&mid] {
-                    if counts.contains_key(&(src, end)) {
-                        candidates.push((mid, src, end));
+            let members = l
+                .node
+                .labels
+                .first()
+                .map(|label| store.label_members(true, label, block.to_vec()))
+                .transpose()?;
+            let mut seen = 0;
+            let mut intersect = |mid, end| -> Result<(), QueryError> {
+                if seen % 128 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                seen += 1;
+                if members.as_ref().is_some_and(|m| !m.contains(&mid)) {
+                    return Ok(());
+                }
+                for &(src, weight) in &via[&mid] {
+                    if let Some(n) = counts.get_mut(&(src, end)) {
+                        *n = n
+                            .checked_add(weight)
+                            .ok_or_else(|| invalid("GQL COUNT overflow"))?;
                     }
                 }
+                Ok(())
             };
             if let Some(edges) = store.bounded_edges(block, r.direction, right, 65536)? {
                 for (mid, end, _) in edges {
-                    intersect(mid, end);
+                    intersect(mid, end)?;
                 }
             } else {
                 for (mid, edges) in store.labeled_adjacency(
@@ -244,28 +280,8 @@ pub(super) fn optional_weights<'p>(
                     AdjacencyBounds::default(),
                 )? {
                     for edge in edges {
-                        intersect(mid, edge.node);
+                        intersect(mid, edge.node)?;
                     }
-                }
-            }
-            // Label membership is required only for middle nodes that connect
-            // a requested endpoint pair. Parallel edges retain their multiplicity.
-            let members = if let Some(label) = l.node.labels.first() {
-                let mut ids = candidates
-                    .iter()
-                    .map(|&(mid, _, _)| mid)
-                    .collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids.dedup();
-                Some(store.label_members(true, label, ids)?)
-            } else {
-                None
-            };
-            for (mid, src, end) in candidates {
-                if members.as_ref().is_none_or(|s| s.contains(&mid)) {
-                    *counts
-                        .get_mut(&(src, end))
-                        .expect("requested endpoint pair") += 1;
                 }
             }
         }
@@ -280,7 +296,7 @@ pub(super) fn optional_weights<'p>(
         })
     };
     let (group_left, group_right) = (uses(a), uses(b));
-    let mut slots = ah_hash_map();
+    let mut slots = ah_hash_map::<_, usize>();
     let mut weights = Vec::<i64>::new();
     for (mut row, (src, dst)) in std::mem::take(rows).into_iter().zip(pairs) {
         let n = counts[&(src, dst)];
@@ -290,7 +306,9 @@ pub(super) fn optional_weights<'p>(
             n != 0,
         );
         if let Some(&slot) = slots.get(&identity) {
-            weights[slot] += n.max(1);
+            weights[slot] = weights[slot]
+                .checked_add(n.max(1))
+                .ok_or_else(|| invalid("GQL COUNT overflow"))?;
         } else {
             slots.insert(identity, weights.len());
             row.insert(
