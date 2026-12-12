@@ -21,6 +21,7 @@
 //! whose grouping dependency cannot be proven from the inner group keys.
 
 use super::build_column_scope;
+use crate::parser::visit::rewrite_value_expr;
 use crate::parser::{Expr, GroupByModifier, Select, SelectItem, SubQuery};
 use crate::storage::Database;
 use std::collections::HashMap;
@@ -31,11 +32,21 @@ use std::collections::HashMap;
 /// repeatedly at one level so a chain of grouped derived tables collapses in
 /// one planning pass, then descends into the remaining derived/join sources.
 pub(crate) fn flatten_grouped_derived(db: &Database, select: &mut Select) -> usize {
-    let mut applied = 0usize;
+    if !flatten_enabled() {
+        return 0;
+    }
+    // Remove plain, ungrouped derived boundaries first. Production queries
+    // commonly wrap the base joins in `v` and then aggregate `v` in `b`;
+    // keeping `v` as a CTE prevents the grouped flatten below from reaching
+    // the base tables even when the outer aggregate is collapsible.
+    let mut applied = inline_plain_derived(db, select);
     while let Some(merged) = build_merged_select(db, select) {
         *select = merged;
         applied += 1;
     }
+    // The grouped merge can expose another plain derived source (for example
+    // the status source inside `v`). Inline it with the same proof rules.
+    applied += inline_plain_derived(db, select);
     if let Some(inner) = select.derived.as_mut().and_then(SubQuery::as_select_mut) {
         applied += flatten_grouped_derived(db, inner);
     }
@@ -45,6 +56,348 @@ pub(crate) fn flatten_grouped_derived(db: &Database, select: &mut Select) -> usi
         }
     }
     applied
+}
+
+/// Differential-testing switch for the automatic derived-table flatten.
+///
+/// The rewrite is on everywhere in production. Tests disable it through the
+/// in-process environment override so a single fixture can be executed with
+/// and without the optimization and compared row by row. This is intentionally
+/// not a user-settable server variable; it exists only under `cfg(test)`.
+#[cfg(test)]
+fn flatten_enabled() -> bool {
+    !matches!(
+        crate::util::env::var("WB_FLATTEN_DERIVED")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+#[cfg(not(test))]
+#[inline]
+fn flatten_enabled() -> bool {
+    true
+}
+
+/// Inline plain (ungrouped, non-distinct) derived sources into their parent
+/// block. This is deliberately narrower than a general view merge: it only
+/// removes a boundary when the inner projection can be substituted column by
+/// column and the inner block cannot change cardinality or duplicate rows.
+fn inline_plain_derived(db: &Database, select: &mut Select) -> usize {
+    let mut applied = 0usize;
+    if let Some(inner) = select.derived.as_mut().and_then(SubQuery::as_select_mut) {
+        applied += inline_plain_derived(db, inner);
+    }
+    // Do not inline join-side derived tables. A JOIN subquery keeps its own
+    // column scope; merging it into the parent can make otherwise-qualified
+    // columns ambiguous and can change which dict/category expression wins.
+    while let Some(merged) = build_inlined_plain_select(db, select) {
+        *select = merged;
+        applied += 1;
+    }
+    applied
+}
+
+fn build_inlined_plain_select(db: &Database, outer: &Select) -> Option<Select> {
+    if outer.rls_security_context.is_some()
+        || outer.rls_expression_settings.is_some()
+        || outer.no_merge
+        || outer.values.is_some()
+        || outer.json_table.is_some()
+        || outer.from.len() != 1
+        || outer.joins.iter().any(|join| join.lateral)
+        || outer.distinct
+        || outer.for_update
+        || outer.lock_clause.is_some()
+        || outer.sql_calc_found_rows
+        || !outer.named_windows.is_empty()
+    {
+        return None;
+    }
+    let source = outer.from.first()?;
+    let derived_alias = source.alias.as_deref().unwrap_or(source.name.as_str());
+    let inner = outer.derived.as_ref()?.as_select()?;
+    if !plain_derived_candidate(inner) {
+        return None;
+    }
+    if inner.from.len() != 1 {
+        return None;
+    }
+
+    let mut merged = outer.clone();
+    let projection = &inner.projection;
+    let wildcard = projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+        )
+    });
+    let base_source = inner.derived.is_none();
+    let source_alias = if base_source {
+        // A base inner source inherits the derived alias below, so inner-scope
+        // references must be qualified with that alias.
+        derived_alias
+    } else {
+        inner.from[0]
+            .alias
+            .as_deref()
+            .unwrap_or(inner.from[0].name.as_str())
+    };
+    // Qualifiers are resolved against the inner block's own scope, then mapped
+    // onto the names that survive the merge: an unaliased base main source is
+    // re-aliased to the derived alias, so `c_inspect_status.sf_times` must
+    // become `STATUS.sf_times` (SQL alias-shadowing hides the real table name).
+    let main_merged_qualifier = inner.from[0].alias.clone().unwrap_or_else(|| {
+        if wildcard || base_source {
+            derived_alias.to_string()
+        } else {
+            inner.from[0].name.clone()
+        }
+    });
+    let alias_map = if wildcard {
+        // `SELECT *` over one base relation: retain the derived alias on the
+        // inner table ref so qualified parent references keep resolving.
+        if projection.iter().any(|item| {
+            !matches!(
+                item,
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+            )
+        }) || !inner.joins.is_empty()
+            || inner.from[0]
+                .alias
+                .as_deref()
+                .is_some_and(|alias| alias != derived_alias)
+        {
+            return None;
+        }
+        HashMap::new()
+    } else {
+        derived_projection_alias_map(db, inner, projection, source_alias, &main_merged_qualifier)?
+    };
+
+    merged.from = inner.from.clone();
+    merged.derived = inner.derived.clone();
+    merged.table = inner.table.clone();
+    merged.joins = inner.joins.clone();
+    if (wildcard || base_source) && merged.from[0].alias.is_none() {
+        merged.from[0].alias = Some(derived_alias.to_string());
+    }
+    // A parent projection that is a bare reference to a derived output inherits
+    // that output's column name. Substituting the derived expression can change
+    // the natural name (`inspect_category_sf` -> `t1.NAME` yields `NAME`), so
+    // pin the original name with an explicit alias. Without this the column
+    // silently changes identity and a later layer re-binds it to an unrelated
+    // source column that happens to share the spelling.
+    let preserved_names: Vec<Option<String>> = merged
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr {
+                expr: Expr::Identifier(name),
+                alias: None,
+            } if alias_map.contains_key(&name.to_ascii_lowercase()) => Some(name.clone()),
+            SelectItem::Expr {
+                expr: Expr::CompoundIdentifier(parts),
+                alias: None,
+            } if parts.len() == 2
+                && parts[0].eq_ignore_ascii_case(derived_alias)
+                && alias_map.contains_key(&parts[1].to_ascii_lowercase()) =>
+            {
+                Some(parts[1].clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let rewrite = |expr: &mut Expr| {
+        if wildcard {
+            return;
+        }
+        rewrite_value_expr(expr, |node| {
+            let replacement = match node {
+                Expr::Identifier(name) => alias_map.get(&name.to_ascii_lowercase()).cloned(),
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() == 2 && parts[0].eq_ignore_ascii_case(derived_alias) =>
+                {
+                    alias_map.get(&parts[1].to_ascii_lowercase()).cloned()
+                }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                *node = replacement;
+                false
+            } else {
+                true
+            }
+        });
+    };
+
+    for item in &mut merged.projection {
+        match item {
+            SelectItem::Expr { expr, .. } => rewrite(expr),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return None,
+        }
+    }
+    for (item, preserved) in merged.projection.iter_mut().zip(preserved_names) {
+        if let (
+            SelectItem::Expr {
+                alias: alias @ None,
+                ..
+            },
+            Some(name),
+        ) = (item, preserved)
+        {
+            *alias = Some(name);
+        }
+    }
+    for key in &mut merged.group_by {
+        rewrite(key);
+    }
+    if let Some(having) = &mut merged.having {
+        rewrite(having);
+    }
+    for order in &mut merged.order_by {
+        rewrite(&mut order.expr);
+    }
+    if let Some(selection) = &mut merged.selection {
+        rewrite(selection);
+    }
+    let mut joins = inner.joins.clone();
+    for mut join in outer.joins.clone() {
+        if let Some(condition) = &mut join.condition {
+            rewrite(condition);
+        }
+        joins.push(join);
+    }
+    merged.joins = joins;
+
+    // The parent filter was rewritten with `merged.selection` above; keep that
+    // rewritten form when merging it with the inner filter instead of the
+    // original (derived-alias-qualified) text.
+    merged.selection = combine_filters(inner.selection.clone(), merged.selection.take());
+    if merged.projection.is_empty() {
+        return None;
+    }
+    // The inner derived block may itself be a wrapper around another derived
+    // source (`(SELECT * FROM base) STATUS`). Keeping `inner.derived` in the
+    // merged block lets the outer loop remove that wrapper next.
+    Some(merged)
+}
+
+fn plain_derived_candidate(select: &Select) -> bool {
+    select.rls_security_context.is_none()
+        && select.rls_expression_settings.is_none()
+        && !select.no_merge
+        && !select.straight_join
+        && select.values.is_none()
+        && select.json_table.is_none()
+        && select.from.len() == 1
+        && select.joins.iter().all(|join| !join.lateral)
+        && !select.distinct
+        && select.group_by.is_empty()
+        && select.grouping_sets.is_empty()
+        && select.group_by_modifier == GroupByModifier::None
+        && select.having.is_none()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && select.order_by.is_empty()
+        && !select.for_update
+        && select.lock_clause.is_none()
+        && !select.sql_calc_found_rows
+        && select.named_windows.is_empty()
+        && !select.projection.is_empty()
+        && select.projection.iter().all(|item| match item {
+            SelectItem::Expr { expr, .. } => !contains_aggregate(expr),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+        })
+        && select
+            .selection
+            .as_ref()
+            .is_none_or(|filter| !expr_contains_subquery(filter))
+        && select.projection.iter().all(|item| match item {
+            SelectItem::Expr { expr, .. } => !expr_contains_subquery(expr),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+        })
+}
+
+fn combine_filters(first: Option<Expr>, second: Option<Expr>) -> Option<Expr> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(Expr::Binary {
+            left: Box::new(first),
+            op: crate::parser::BinaryOp::And,
+            right: Box::new(second),
+        }),
+        (Some(first), None) => Some(first),
+        (None, second) => second,
+    }
+}
+
+fn derived_projection_alias_map(
+    db: &Database,
+    inner: &Select,
+    projection: &[SelectItem],
+    source_alias: &str,
+    main_merged_qualifier: &str,
+) -> Option<HashMap<String, Expr>> {
+    // Resolve each bare column against the inner block's own scope *before*
+    // the derived boundary disappears. Qualifying to the table the column was
+    // actually bound to (main source or a JOIN) preserves the inner lookup when
+    // the parent later adds sources with overlapping column names, and avoids
+    // mis-binding a JOIN column to the main table just because it is aliased.
+    let scope = build_column_scope(db, inner, None).ok();
+    let mut map = HashMap::with_capacity(projection.len());
+    for item in projection {
+        let SelectItem::Expr { expr, alias } = item else {
+            return None;
+        };
+        let name = alias
+            .clone()
+            .or_else(|| super::expr_column_name(expr).map(str::to_string))?;
+        let mut expression = expr.clone();
+        rewrite_value_expr(&mut expression, |node| {
+            let Expr::Identifier(name) = node else {
+                return true;
+            };
+            // `resolve_scope_owner` returns the owning scope table index so the
+            // main source is identified positionally: the engine may stamp
+            // database-qualified names (`test.c_inspect_status`) that a string
+            // comparison against the raw `from[0].name` would miss.
+            let owners = scope
+                .as_ref()
+                .map(|scope| resolve_scope_owner(scope, name))
+                .unwrap_or_default();
+            let qualifier = match owners.as_slice() {
+                [0] => main_merged_qualifier.to_string(),
+                [owner] => {
+                    let table = &scope.as_ref().unwrap().tables[*owner];
+                    table.alias.clone().unwrap_or_else(|| table.name.clone())
+                }
+                // Ambiguous or unresolved: fall back to the derived source
+                // alias. Name resolution then reports the real diagnostic
+                // instead of us silently picking a table.
+                _ => source_alias.to_string(),
+            };
+            *node = Expr::CompoundIdentifier(vec![qualifier, name.clone()]);
+            false
+        });
+        if map.insert(name.to_ascii_lowercase(), expression).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+/// Indices (in scope order) of the visible inner tables that own `column`.
+fn resolve_scope_owner(scope: &super::ColumnScope<'_>, column: &str) -> Vec<usize> {
+    scope
+        .tables
+        .iter()
+        .enumerate()
+        .filter(|(_, table)| table.visible && table.has_column(column))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// One inner projection column exposed by the derived table.
