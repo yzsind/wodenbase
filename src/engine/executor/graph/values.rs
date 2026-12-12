@@ -76,6 +76,16 @@ pub(super) fn eval(
         Expression::Reduce(..) | Expression::Count(_) | Expression::CountDistinct(_) => {
             Err(invalid("Aggregate requires a grouped RETURN projection"))
         }
+        Expression::PerInputLimit(limit) => eval(store, atoms, row, limit),
+        Expression::Coalesce(items) => {
+            for item in items {
+                let value = eval(store, atoms, row, item)?;
+                if !value.is_null() {
+                    return Ok(value);
+                }
+            }
+            Ok(Json::Null)
+        }
         Expression::Atom(index) => {
             let atom = atoms
                 .get(*index)
@@ -138,6 +148,35 @@ pub(super) fn eval(
             Bound::Element(entry) => Ok(Json::String(entry.id.to_string())),
             _ => Err(invalid("ELEMENT_ID requires a node or an edge")),
         },
+        Expression::PathElementId(name, offset, edge) => {
+            let path = match binding(row, name)? {
+                Bound::Null => return Ok(Json::Null),
+                Bound::Path(path) => path,
+                _ => return Err(invalid("Path element access requires a path")),
+            };
+            let value = eval(store, atoms, row, offset)?;
+            if value.is_null() {
+                return Ok(Json::Null);
+            }
+            let Some(index) = value.as_i64() else {
+                return Err(invalid("Path position must be an INT64"));
+            };
+            let len = if *edge {
+                path.edges.len()
+            } else {
+                path.nodes.len()
+            };
+            let pos = if index < 0 { index + len as i64 } else { index };
+            let Some(pos) = usize::try_from(pos).ok().filter(|&i| i < len) else {
+                return Ok(Json::Null);
+            };
+            let id = if *edge {
+                path.edges[pos].id
+            } else {
+                path.nodes[pos]
+            };
+            Ok(Json::String(id.to_string()))
+        }
         Expression::PathCost(name) => match binding(row, name)? {
             Bound::Null => Ok(Json::Null),
             Bound::Path(path) => Ok(path

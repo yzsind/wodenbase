@@ -18,6 +18,9 @@ pub(in crate::engine::executor::graph) struct Retirement {
     frontier: u64,
     part: usize,
     after: Option<IndexKey>,
+    batches: u64,
+    retries: u64,
+    last_error: Option<u16>,
 }
 
 fn descriptor_state(row: &StoredRow, generation: u64) -> Result<ObjectState, QueryError> {
@@ -29,6 +32,51 @@ fn descriptor_state(row: &StoredRow, generation: u64) -> Result<ObjectState, Que
 }
 
 impl GraphStore<'_> {
+    // Diagnostic view of queued jobs only. Take a copy under the queue
+    // mutex before formatting rows. Never access storage under this lock.
+    pub(in crate::engine::executor::graph) fn retirement_rows(&self) -> Vec<Vec<Value>> {
+        let oldest = self.db.oldest_active_snapshot_scn();
+        let jobs: Vec<_> = QUEUE
+            .lock()
+            .iter()
+            .filter(|j| {
+                j.db.as_ptr() == Arc::as_ptr(self.db)
+                    && j.table == self.table.id
+                    && j.generation == self.table.active_generation
+            })
+            .map(|j| (j.owner, j.frontier, j.batches, j.retries, j.last_error))
+            .collect();
+        let text = |n: u64| Value::String(n.to_string());
+        jobs.into_iter()
+            .map(|(owner, frontier, batches, retries, error)| {
+                let status = if oldest.is_some_and(|sn| sn < frontier) {
+                    "WAITING_FOR_SNAPSHOT"
+                } else if error.is_some() {
+                    "RETRY"
+                } else {
+                    "QUEUED"
+                };
+                vec![
+                    text(owner.id),
+                    Value::String(
+                        if owner.role == INDEX {
+                            "INDEX"
+                        } else {
+                            "PROJECTION"
+                        }
+                        .into(),
+                    ),
+                    Value::String(status.into()),
+                    text(frontier),
+                    oldest.map_or(Value::Null, text),
+                    text(batches),
+                    text(retries),
+                    error.map_or(Value::Null, |e| text(u64::from(e))),
+                ]
+            })
+            .collect()
+    }
+
     pub(in crate::engine::executor::graph) fn retire(
         &mut self,
         name: &str,
@@ -82,6 +130,9 @@ impl GraphStore<'_> {
             frontier: 0,
             part: 0,
             after: None,
+            batches: 0,
+            retries: 0,
+            last_error: None,
         }))
     }
 }
@@ -201,6 +252,17 @@ pub(in crate::engine::executor) fn purge_retired(db: &Arc<Database>) -> bool {
     } else {
         crate::storage::with_nonblocking_lock_waits(|| job.batch(db))
     };
+    match &result {
+        Err(error) => {
+            job.retries = job.retries.saturating_add(1);
+            job.last_error = Some(error.code());
+        }
+        Ok(false) if !blocked => {
+            job.batches = job.batches.saturating_add(1);
+            job.last_error = None;
+        }
+        _ => {}
+    }
     if !matches!(result, Ok(true)) {
         QUEUE.lock().push_back(job);
     }

@@ -12872,7 +12872,7 @@ fn graph_table_estimates(db: &Database, descriptor: &TableSchema, table: &TableR
                     for step in &pattern.steps {
                         let degree = statistics
                             .as_ref()
-                            .map(|stats| stats.fanout(previous, step.direction))
+                            .map(|stats| stats.fanout(previous, step))
                             .unwrap_or(match step.direction {
                                 Direction::Either => 2.0 * FALLBACK_DEGREE,
                                 Direction::Out | Direction::In | Direction::Undirected => {
@@ -12900,7 +12900,14 @@ fn graph_table_estimates(db: &Database, descriptor: &TableSchema, table: &TableR
         .result
         .as_ref()
         .and_then(|projection| projection.limit.as_ref());
-    let limit = match limit {
+    let per_input = matches!(limit, Some(Expression::PerInputLimit(_)));
+    let limit = match limit.map(|v| {
+        if let Expression::PerInputLimit(inner) = v {
+            inner.as_ref()
+        } else {
+            v
+        }
+    }) {
         Some(Expression::Atom(index)) => match source.program.atoms.get(*index) {
             Some(Expr::Literal(crate::parser::Literal::UInt(n))) => Some(*n as f64),
             Some(Expr::Literal(crate::parser::Literal::Int(n))) if *n >= 0 => Some(*n as f64),
@@ -12911,6 +12918,16 @@ fn graph_table_estimates(db: &Database, descriptor: &TableSchema, table: &TableR
         },
         _ => None,
     };
+    let limit = limit.map(|n| {
+        if per_input {
+            n * match source.program.clauses.first() {
+                Some(Clause::For(_, items)) => items.len() as f64,
+                _ => FALLBACK_NODE_SCAN,
+            }
+        } else {
+            n
+        }
+    });
     // An ungrouped aggregate has one row even when the traversal is empty.
     if source
         .program
@@ -12983,7 +13000,10 @@ fn push_graph_row_goal(db: &Database, select: &Select, scan: &mut PhysicalPlan) 
         || !result.items.iter().all(|(expr, _)| {
             matches!(
                 expr,
-                Expression::Property(..) | Expression::ElementId(_) | Expression::PathLength(_)
+                Expression::Property(..)
+                    | Expression::ElementId(_)
+                    | Expression::PathLength(_)
+                    | Expression::Cast(_, crate::graph::Cast::Int64)
             )
         })
     {
@@ -13013,7 +13033,18 @@ fn plan_graph_table(
         };
         crate::engine::executor::select::describe_select_columns(db, query)?;
     }
-    let (estimated_rows, estimated_work) = graph_table_estimates(db, &descriptor, table);
+    let (mut estimated_rows, estimated_work) = graph_table_estimates(db, &descriptor, table);
+    if let Some((field, values)) = filter.as_ref().and_then(|expr| {
+        crate::engine::executor::graph::filter_key(&source.program, expr, &columns)
+    }) {
+        if let Some(crate::graph::Clause::Match { patterns, .. }) = source.program.clauses.first() {
+            if let Some(count) = crate::engine::executor::graph::graph_statistics(db, &descriptor)
+                .and_then(|stats| stats.key_rows(&patterns[0].start, field, values))
+            {
+                estimated_rows = estimated_rows.min(count);
+            }
+        }
+    }
     Ok(PhysicalPlan::GraphTableScan {
         row_goal: None,
         source: Arc::new((**source).clone()),

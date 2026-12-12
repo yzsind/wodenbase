@@ -2,37 +2,27 @@
 use super::*;
 use crate::parser::{BinaryOp, Literal};
 
-/// An outer integer equality may seed a typed graph lookup only if the
-/// current snapshot proves that the projected cast is an identity. Keep
-/// the original SQL predicate above the graph scan in either case.
-pub(super) fn indexed_filter(
-    store: &mut storage::GraphStore<'_>,
-    p: &Program,
-    filter: Option<&Expr>,
+pub(crate) const MAX_IN_KEYS: usize = 128;
+
+/// Locate a candidate key for costing and execution. Execution must still
+/// prove the column types in the actual read view and keep the SQL filter.
+pub(crate) fn filter_key<'a, 'b>(
+    p: &'a Program,
+    filter: &'b Expr,
     columns: &[Column],
-) -> Result<Option<Program>, QueryError> {
-    let Some(Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    }) = filter
-    else {
-        return Ok(None);
-    };
+) -> Option<(&'a str, &'b [Expr])> {
     let [Clause::Match {
         patterns,
         optional: false,
         predicate: None,
     }] = p.clauses.as_slice()
     else {
-        return Ok(None);
+        return None;
     };
     let [pattern] = patterns.as_slice() else {
-        return Ok(None);
+        return None;
     };
-    let Some(result) = &p.result else {
-        return Ok(None);
-    };
+    let result = p.result.as_ref()?;
     if result.limit.is_some()
         || !result.order.is_empty()
         || result.distinct
@@ -43,72 +33,119 @@ pub(super) fn indexed_filter(
         || pattern.start.predicate.is_some()
         || pattern.start.labels.is_empty()
     {
-        return Ok(None);
+        return None;
     }
-    let Some(name) = pattern.start.variable.as_deref() else {
-        return Ok(None);
-    };
-    for (col, rhs) in [
-        (left.as_ref(), right.as_ref()),
-        (right.as_ref(), left.as_ref()),
-    ] {
-        let column = match col {
+    let name = pattern.start.variable.as_deref()?;
+    let field = |expr: &Expr| {
+        let column = match expr {
             Expr::Identifier(n) => n,
             Expr::CompoundIdentifier(parts) if parts.len() == 2 => &parts[1],
-            _ => continue,
-        };
-        let integer = match rhs {
-            Expr::Literal(Literal::Int(n)) => *n,
-            Expr::Literal(Literal::UInt(n)) => {
-                if let Ok(n) = i64::try_from(*n) {
-                    n
-                } else {
-                    continue;
-                }
-            }
-            Expr::Placeholder(i) => match crate::engine::params::current_param(*i) {
-                Some(Value::Int(n)) => n,
-                Some(Value::UInt(n)) if n <= i64::MAX as u64 => n as i64,
-                _ => continue,
-            },
-            Expr::BoundValue(Value::Int(n)) => *n,
-            Expr::BoundValue(Value::UInt(n)) if *n <= i64::MAX as u64 => *n as i64,
-            _ => continue,
+            _ => return None,
         };
         let mut property = None;
-        let key = serde_json::Value::from(integer);
-        for ((expr, _), column_def) in result.items.iter().zip(columns) {
-            match expr {
+        for ((item, _), def) in result.items.iter().zip(columns) {
+            match item {
                 Expression::Cast(inner, Cast::Int64) => {
-                    let Expression::Property(var, field) = inner.as_ref() else {
-                        return Ok(None);
+                    let Expression::Property(var, key) = inner.as_ref() else {
+                        return None;
                     };
-                    if var != name || store.seek_rank(&pattern.start.labels, field, &key)? == 0 {
-                        return Ok(None);
+                    if var != name {
+                        return None;
                     }
-                    if column_def.name.eq_ignore_ascii_case(column) {
-                        property = Some(field);
+                    if def.name.eq_ignore_ascii_case(column) {
+                        property = Some(key.as_str());
                     }
                 }
-                Expression::Property(..) | Expression::ElementId(_) => {}
-                _ => return Ok(None),
+                Expression::Property(..) | Expression::ElementId(_) => (),
+                _ => return None,
             }
         }
-        if let Some(field) = property {
-            let mut seek = p.clone();
-            let slot = seek.atoms.len();
-            seek.atoms.push(Expr::Literal(Literal::Int(integer)));
-            let Clause::Match { patterns, .. } = &mut seek.clauses[0] else {
+        property
+    };
+    match filter {
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => field(left)
+            .map(|key| (key, std::slice::from_ref(right.as_ref())))
+            .or_else(|| field(right).map(|key| (key, std::slice::from_ref(left.as_ref())))),
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if !list.is_empty() && list.len() <= MAX_IN_KEYS => Some((field(expr)?, list)),
+        _ => None,
+    }
+}
+
+fn int_key(value: &Expr) -> Option<i64> {
+    match value {
+        Expr::Literal(Literal::Int(n)) | Expr::BoundValue(Value::Int(n)) => Some(*n),
+        Expr::Literal(Literal::UInt(n)) | Expr::BoundValue(Value::UInt(n)) => {
+            i64::try_from(*n).ok()
+        }
+        Expr::Placeholder(i) => match crate::engine::params::current_param(*i) {
+            Some(Value::Int(n)) => Some(n),
+            Some(Value::UInt(n)) => i64::try_from(n).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn indexed_filter(
+    store: &mut storage::GraphStore<'_>,
+    p: &Program,
+    filter: Option<&Expr>,
+    columns: &[Column],
+) -> Result<Option<Program>, QueryError> {
+    let Some((field, values)) = filter.and_then(|f| filter_key(p, f, columns)) else {
+        return Ok(None);
+    };
+    let Clause::Match { patterns, .. } = &p.clauses[0] else {
+        unreachable!()
+    };
+    let start = &patterns[0].start;
+    let probe = serde_json::Value::from(0);
+    for (expr, _) in &p.result.as_ref().unwrap().items {
+        if let Expression::Cast(inner, Cast::Int64) = expr {
+            let Expression::Property(_, key) = inner.as_ref() else {
                 unreachable!()
             };
-            patterns[0]
-                .start
-                .properties
-                .push((field.clone(), Expression::Atom(slot)));
-            return Ok(Some(seek));
+            if store.seek_rank(&start.labels, key, &probe)? == 0 {
+                return Ok(None);
+            }
         }
     }
-    Ok(None)
+    if values.len() > 1
+        && (start.labels.len() != 1 || store.seek_rank(&start.labels, field, &probe)? != 2)
+    {
+        return Ok(None);
+    }
+    let Some(values) = values.iter().map(int_key).collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let mut seek = p.clone();
+    let Clause::Match { patterns, .. } = &mut seek.clauses[0] else {
+        unreachable!()
+    };
+    let root = &mut patterns[0].start;
+    let mut atom = |v: &i64| {
+        let slot = seek.atoms.len();
+        seek.atoms.push(Expr::Literal(Literal::Int(*v)));
+        Expression::Atom(slot)
+    };
+    if let [one] = values.as_slice() {
+        root.properties.push((field.to_owned(), atom(one)));
+    } else {
+        let needle = Expression::Property(root.variable.clone().unwrap(), field.to_owned());
+        root.predicate = Some(Expression::In(
+            Box::new(needle),
+            values.iter().map(atom).collect(),
+        ));
+    }
+    Ok(Some(seek))
 }
 
 /// A seed SELECT is independent of graph bindings and runs once per source
@@ -125,6 +162,17 @@ pub(super) fn seed_rows<'p>(
     let QueryResponse::ResultSet(result) = response else {
         return Err(invalid("GRAPH_TABLE seed SELECT must return a result set"));
     };
+    for column in &result.columns {
+        if matches!(
+            column.column_type,
+            ColumnType::Geometry | ColumnType::Vector
+        ) {
+            return Err(invalid(format!(
+                "TABLE seed column '{}' has unsupported type {:?}",
+                column.name, column.column_type
+            )));
+        }
+    }
     // The SELECT's result and converted bindings coexist during conversion.
     let mut materialized = super::super::mem_budget::ScopedCharge::new(0);
     materialized.add(
@@ -148,11 +196,28 @@ pub(super) fn seed_rows<'p>(
                 Value::Json(v) => {
                     let item = crate::engine::json::to_serde(&v)?;
                     if item.is_object() || item.is_array() {
-                        return Err(invalid("TABLE seed columns must be scalar"));
+                        return Err(invalid(format!(
+                            "TABLE seed column '{}' must be scalar",
+                            column.name
+                        )));
                     }
                     item
                 }
-                value => values::scalar(value)?,
+                // Graph numbers cannot represent arbitrary exact decimals.
+                // Preserve their textual scale and use canonical temporal
+                // text. Internal TIMESTAMP values denote UTC instants.
+                Value::Decimal(_)
+                | Value::DecimalCompact(..)
+                | Value::Decimal128(..)
+                | Value::DecimalWide(_)
+                | Value::Date(_)
+                | Value::DateTime(_)
+                | Value::Time(_)
+                | Value::Year(_)
+                | Value::Timestamp(_) => serde_json::Value::String(value.to_display_string()),
+                value => values::scalar(value).map_err(|e| {
+                    e.map_message(|msg| format!("TABLE seed column '{}': {msg}", column.name))
+                })?,
             };
             if object.insert(column.name.clone(), scalar).is_some() {
                 return Err(invalid("Duplicate TABLE seed field"));

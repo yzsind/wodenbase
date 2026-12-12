@@ -934,3 +934,6 @@ fn graph_runtime_accounts_for_all_parallel_range_probes() {
     }
     assert!(!text.contains("delta_batches=0 "), "{text}");
 }
+
+#[path = "regression.rs"]
+mod regression;

@@ -218,6 +218,7 @@ impl GraphStore<'_> {
         let mut inspected = 0;
         let mut consume = |entries: &[(IndexKey, RowId)], page| -> Result<(), QueryError> {
             crate::engine::cancel::check_cancelled()?;
+            self.claim_edges(entries.len())?;
             inspected += entries.len();
             if inspected > MAX_EDGES.saturating_sub(self.edges_examined) {
                 return Err(invalid("GQL adjacency examination limit exceeded"));
@@ -330,6 +331,9 @@ impl GraphStore<'_> {
             .iter()
             .map(|id| examined.get(id).copied().unwrap_or(0))
             .sum::<usize>();
+        if total > inspected {
+            self.claim_edges(total - inspected)?;
+        }
         self.add_worker_edges(total)?;
         self.charge(total * std::mem::size_of::<LabeledNeighbor>())?;
         if let Some(c) = &self.profile.counters {

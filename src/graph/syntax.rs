@@ -92,6 +92,38 @@ pub(crate) fn parse_table(sql: &str) -> Result<(crate::parser::QualifiedName, Pr
     Ok((name, program, body_start))
 }
 
+pub(super) fn seed_column(item: &crate::parser::SelectItem) -> Option<&str> {
+    use crate::parser::SelectItem;
+    match item {
+        SelectItem::Expr { alias: Some(a), .. } => Some(a),
+        SelectItem::Expr {
+            expr: Expr::Identifier(n),
+            ..
+        } => Some(n),
+        SelectItem::Expr {
+            expr: Expr::CompoundIdentifier(p),
+            ..
+        } => p.last().map(String::as_str),
+        _ => None,
+    }
+}
+
+/// Check the complete query tree both before and after view expansion.
+pub(crate) fn valid_seed_select(query: &crate::parser::Select) -> bool {
+    struct Check(bool);
+    impl crate::parser::visit::AstVisitor for Check {
+        fn enter_select(&mut self, q: &crate::parser::Select) {
+            self.0 |= q.for_update || q.lock_clause.is_some() || q.sql_calc_found_rows;
+        }
+        fn enter_table_ref(&mut self, t: &crate::parser::TableRef) {
+            self.0 |= t.graph_table.is_some() || t.system_time.is_some();
+        }
+    }
+    let mut check = Check(false);
+    crate::parser::visit::visit_select(&mut check, query);
+    !check.0
+}
+
 fn parse_error(sql: &str, offset: usize, message: impl Into<String>) -> ParseError {
     let before = &sql[..offset];
     ParseError {
@@ -266,18 +298,27 @@ impl<'s> Parser<'s> {
                 Command::ShowGraphs
             } else {
                 self.require("GRAPH")?;
-                let ranges = self.eat("RANGE");
-                let indexes = self.eat("INDEXES");
+                let retirements = self.eat("RETIREMENTS");
+                let edges = !retirements && self.eat("EDGE");
+                let ranges = !retirements && !edges && self.eat("RANGE");
+                if edges && !self.at("INDEXES") {
+                    return self.err("Expected EDGE INDEXES");
+                }
+                let indexes = !retirements && self.eat("INDEXES");
                 if ranges && !indexes {
                     return self.err("Expected RANGE INDEXES");
                 }
-                if !indexes {
+                if !retirements && !indexes {
                     self.require("PROJECTIONS")?;
                 }
                 self.require("ON")?;
                 let name = self.name()?;
-                if ranges {
+                if retirements {
+                    Command::ShowRetirements(name)
+                } else if ranges {
                     Command::ShowRanges(name)
+                } else if edges {
+                    Command::ShowEdgeIndexes(name)
                 } else if indexes {
                     Command::ShowIndexes(name)
                 } else {
@@ -316,7 +357,13 @@ impl<'s> Parser<'s> {
                 let name = self.name()?;
                 self.require("ON")?;
                 let graph = self.name()?;
-                self.require("NODE")?;
+                let edge = self.eat("EDGE");
+                if edge && !unique {
+                    return self.err("An EDGE index requires UNIQUE");
+                }
+                if !edge {
+                    self.require("NODE")?;
+                }
                 self.require("LABEL")?;
                 let label = self.name()?;
                 self.require_symbol('(')?;
@@ -341,6 +388,7 @@ impl<'s> Parser<'s> {
                     property,
                     kind,
                     unique,
+                    edge,
                     parts,
                 }) else {
                     return self.err("Expected 1 to 8 distinct graph index properties");
@@ -463,7 +511,7 @@ impl<'s> Parser<'s> {
     /// Parse the nested SQL in its own source scope. Keep the SELECT in
     /// atoms so name resolution, dependencies and parameter visitors see it.
     fn seed_select(&mut self) -> Result<usize> {
-        use crate::parser::{SelectItem, Statement};
+        use crate::parser::Statement;
         self.require_symbol('(')?;
         if !self.at("SELECT") {
             return self.err("TABLE input requires a SELECT");
@@ -493,33 +541,13 @@ impl<'s> Parser<'s> {
         let Statement::Select(query) = stmt else {
             return self.err("TABLE input requires a read-only SELECT");
         };
-        struct Check(bool);
-        impl crate::parser::visit::AstVisitor for Check {
-            fn enter_select(&mut self, q: &crate::parser::Select) {
-                self.0 |= q.for_update || q.lock_clause.is_some() || q.sql_calc_found_rows;
-            }
-            fn enter_table_ref(&mut self, t: &crate::parser::TableRef) {
-                self.0 |= t.graph_table.is_some() || t.system_time.is_some();
-            }
-        }
-        let mut check = Check(false);
-        crate::parser::visit::visit_select(&mut check, &query);
-        if check.0 {
+        if !valid_seed_select(&query) {
             return self.err("TABLE input requires a nonlocking SELECT in the statement snapshot");
         }
         let mut names = std::collections::HashSet::new();
         for item in &query.projection {
-            let name = match item {
-                SelectItem::Expr { alias: Some(a), .. } => a,
-                SelectItem::Expr {
-                    expr: Expr::Identifier(n),
-                    ..
-                } => n,
-                SelectItem::Expr {
-                    expr: Expr::CompoundIdentifier(p),
-                    ..
-                } if !p.is_empty() => p.last().unwrap(),
-                _ => return self.err("Each TABLE seed column needs a name or AS alias"),
+            let Some(name) = seed_column(item) else {
+                return self.err("Each TABLE seed column needs a name or AS alias");
             };
             if name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
                 return self.err("Duplicate or empty TABLE seed column");
@@ -557,26 +585,70 @@ impl<'s> Parser<'s> {
                     predicate,
                 });
             } else if self.eat("MERGE") {
-                if !clauses
-                    .iter()
-                    .all(|c| matches!(c, Clause::For(..) | Clause::ForJson(..)))
-                {
-                    return self.err("MERGE only accepts FOR inputs");
-                }
-                let element = self.element('(', ')', true)?;
+                let mut pattern = self.pattern(true)?;
+                let (element, endpoints) = if pattern.steps.is_empty() {
+                    if !clauses
+                        .iter()
+                        .all(|c| matches!(c, Clause::For(..) | Clause::ForJson(..)))
+                    {
+                        return self.err("MERGE only accepts FOR inputs");
+                    }
+                    (pattern.start, None)
+                } else {
+                    if pattern.steps.len() != 1
+                        || !clauses.iter().all(|c| {
+                            matches!(
+                                c,
+                                Clause::For(..)
+                                    | Clause::ForJson(..)
+                                    | Clause::Match {
+                                        optional: false,
+                                        ..
+                                    }
+                            )
+                        })
+                    {
+                        return self.err("Edge MERGE requires a single step after FOR or MATCH");
+                    }
+                    let step = pattern.steps.pop().unwrap();
+                    let endpoint = |e: Element| {
+                        e.variable.filter(|_| {
+                            e.labels.is_empty() && e.properties.is_empty() && e.predicate.is_none()
+                        })
+                    };
+                    let (Some(from), Some(to)) = (endpoint(pattern.start), endpoint(step.node))
+                    else {
+                        return self.err("Edge MERGE requires bound node variables");
+                    };
+                    (step.edge, Some((from, to, step.direction)))
+                };
                 if element.labels.len() != 1 || element.properties.is_empty() {
                     return self.err("MERGE needs one label and a complete unique key");
                 }
                 let changes = if self.eat("SET") {
                     let changes = self.list(|p| p.change(true))?;
-                    if !changes.iter().all(|c|matches!(c,Change::Property{key,..} if !element.properties.iter().any(|(k,_)| k==key))){
+                    if !changes.iter().all(|c| {
+                        let Change::Property { variable, key, .. } = c else {
+                            return false;
+                        };
+                        element.variable.as_ref() == Some(variable)
+                            && !element.properties.iter().any(|(name, _)| name == key)
+                    }) {
                         return self.err("MERGE SET only supports non-key properties");
                     }
                     Some(changes)
                 } else {
                     None
                 };
-                clauses.push(Clause::Merge(element));
+                clauses.push(match endpoints {
+                    Some((from, to, direction)) => Clause::MergeEdge {
+                        from,
+                        to,
+                        direction,
+                        edge: element,
+                    },
+                    None => Clause::Merge(element),
+                });
                 if let Some(changes) = changes {
                     clauses.push(Clause::Set(changes));
                 }
@@ -681,7 +753,13 @@ impl<'s> Parser<'s> {
                 Vec::new()
             };
             let limit = if !columns && self.eat("LIMIT") {
-                Some(self.expression(0)?)
+                let limit = self.expression(0)?;
+                Some(if self.eat("PER") {
+                    self.require("INPUT")?;
+                    Expression::PerInputLimit(Box::new(limit))
+                } else {
+                    limit
+                })
             } else {
                 None
             };
@@ -809,9 +887,7 @@ impl<'s> Parser<'s> {
             }
             PathMode::Walk
         };
-        if !insert && !self.eat("PATH") {
-            self.eat("PATHS");
-        }
+        let whole_path = !insert && (self.eat("PATH") || self.eat("PATHS"));
         let start = self.element('(', ')', insert)?;
         let mut steps = Vec::new();
         let mut max_hops = 0u16;
@@ -874,8 +950,8 @@ impl<'s> Parser<'s> {
             return self.err("Shortest paths require an edge pattern");
         }
         let mode = if cheapest || (shortest && !any) {
-            if steps.len() != 1 {
-                return self.err("Ranked paths require one bounded edge pattern");
+            if steps.len() != 1 && !whole_path {
+                return self.err("Multi-step ranking requires PATH before the start node");
             }
             PathMode::Ranked {
                 constraint: Box::new(mode),
@@ -961,6 +1037,12 @@ impl<'s> Parser<'s> {
             if operators == 64 {
                 return self.err("GQL expression contains too many chained operators");
             }
+            let negated = min <= 3
+                && self.at("NOT")
+                && matches!(self.tokens.get(self.pos+1),Some((_,Token::Word(n))) if n.eq_ignore_ascii_case("IN"));
+            if negated {
+                self.pos += 1;
+            }
             if min <= 3 && self.eat("IN") {
                 operators += 1;
                 self.require_symbol('[')?;
@@ -972,6 +1054,9 @@ impl<'s> Parser<'s> {
                     values
                 };
                 left = Expression::In(Box::new(left), list);
+                if negated {
+                    left = Expression::Not(Box::new(left));
+                }
                 continue;
             }
             if min <= 3 && self.eat("IS") {
@@ -1055,6 +1140,24 @@ impl<'s> Parser<'s> {
             };
             self.require_symbol(')')?;
             return Ok(Expression::Cast(Box::new(expr), kind));
+        }
+        if self.eat("COALESCE") {
+            self.require_symbol('(')?;
+            let items = self.list(|p| p.expression(0))?;
+            self.require_symbol(')')?;
+            return Ok(Expression::Coalesce(items));
+        }
+        if self.at("PATH_NODE_ID") || self.at("PATH_EDGE_ID") {
+            let edge = self.eat("PATH_EDGE_ID");
+            if !edge {
+                self.require("PATH_NODE_ID")?;
+            }
+            self.require_symbol('(')?;
+            let name = self.name()?;
+            self.require_symbol(',')?;
+            let offset = self.expression(0)?;
+            self.require_symbol(')')?;
+            return Ok(Expression::PathElementId(name, Box::new(offset), edge));
         }
         if self.eat("PATH_COST") {
             self.require_symbol('(')?;
@@ -1234,6 +1337,10 @@ fn equivalent(a: &Expression, b: &Expression, atoms: &[Expr]) -> bool {
         (Cast(x, k), Cast(y, l)) => k == l && same(x, y),
         (IsNull(x, k), IsNull(y, l)) => k == l && same(x, y),
         (Binary(x, k, r), Binary(y, l, s)) => k == l && same(x, y) && same(r, s),
+        (PathElementId(n, x, e), PathElementId(m, y, f)) => n == m && e == f && same(x, y),
+        (Coalesce(xs), Coalesce(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
+        }
         (In(x, xs), In(y, ys)) => {
             same(x, y) && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
         }

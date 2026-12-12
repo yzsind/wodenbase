@@ -26,7 +26,7 @@ impl PartialOrd for Candidate {
     }
 }
 
-fn advance(cost: &Json, weight: Json) -> Result<Json, QueryError> {
+pub(super) fn advance(cost: &Json, weight: Json) -> Result<Json, QueryError> {
     let w = weight
         .as_f64()
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -76,23 +76,87 @@ pub(super) fn search<'p>(
         id: 0,
     }));
     let mut selected = crate::util::fast_hash::ah_hash_map::<u64, u8>();
-    let mut expanded = crate::util::fast_hash::ah_hash_map::<(u64, u8), u8>();
+    let mut expanded = crate::util::fast_hash::ah_hash_map();
+    let mut candidates = Vec::new();
     // At the same depth identical WALK states have identical continuations.
     // An endpoint predicate can observe a bound edge group, so keep such
     // prefixes separate. Finish the search even for a pre-bound target:
     // invalid weights on another reachable edge must be reported.
-    let prune = *mode == PathMode::Walk && step.edge.variable.is_none();
+    let prune = *mode == PathMode::Walk
+        && step.edge.variable.is_none()
+        && !pattern
+            .path
+            .as_deref()
+            .is_some_and(|name| row.contains_key(name));
     while let Some(Reverse(candidate)) = queue.pop() {
         crate::engine::cancel::check_cancelled()?;
         let node = arena[candidate.id].node;
         if prune {
-            let n = expanded.entry((node, candidate.depth)).or_default();
+            // Equal costs in different representations do not have
+            // identical continuations (checked integer vs floating addition).
+            let class = if weight.is_none() {
+                (false, 0)
+            } else if let Some(n) = candidate.cost.as_u64() {
+                (false, n)
+            } else {
+                (true, candidate.cost.as_f64().unwrap().to_bits())
+            };
+            let n = expanded
+                .entry((node, candidate.depth, class))
+                .or_insert(0u8);
             if *n == k {
                 continue;
             }
             *n += 1;
         }
-        if candidate.depth >= step.lower && selected.get(&node).copied().unwrap_or(0) < k {
+        if candidate.depth >= step.lower {
+            // Accounted together with the arena slot. Retain only the
+            // ordering key until all competing prefixes have been expanded.
+            candidates.push(Candidate {
+                cost: candidate.cost.clone(),
+                depth: candidate.depth,
+                id: candidate.id,
+            });
+        }
+        if candidate.depth == step.upper {
+            continue;
+        }
+        let before = store.examined();
+        let old = arena.len();
+        for n in step_neighbors(store, node, step)? {
+            if repeats(&arena, candidate.id, mode, &n)
+                || match_element(store, atoms, row, &step.edge, n.edge)?.is_none()
+            {
+                continue;
+            }
+            let cost = match weight {
+                Some(name) => advance(&candidate.cost, store.property(n.edge, name)?)?,
+                None => Json::from(candidate.depth + 1),
+            };
+            scratch.add(384)?;
+            let id = arena.len();
+            arena.push(Prefix {
+                parent: candidate.id,
+                node: n.node,
+                edge: Some(n.edge),
+            });
+            queue.push(Reverse(Candidate {
+                cost,
+                depth: candidate.depth + 1,
+                id,
+            }));
+        }
+        store.hop(step, candidate.depth + 1, 1, arena.len() - old, before);
+    }
+    // A floating edge can round an integer prefix above 2^53 down.
+    // The first k queue pops then need not be the cheapest k endpoints.
+    if weight.is_some() && !candidates.is_sorted() {
+        candidates.sort_unstable();
+    }
+    for candidate in candidates {
+        crate::engine::cancel::check_cancelled()?;
+        let node = arena[candidate.id].node;
+        if selected.get(&node).copied().unwrap_or(0) < k {
             let mut endpoint = Cow::Borrowed(row);
             let mut path = None;
             let compatible = if let Some(name) = &step.edge.variable {
@@ -141,35 +205,6 @@ pub(super) fn search<'p>(
                 }
             }
         }
-        if candidate.depth == step.upper {
-            continue;
-        }
-        let before = store.examined();
-        let old = arena.len();
-        for n in store.adjacent(node, step.direction)? {
-            if repeats(&arena, candidate.id, mode, &n)
-                || match_element(store, atoms, row, &step.edge, n.edge)?.is_none()
-            {
-                continue;
-            }
-            let cost = match weight {
-                Some(name) => advance(&candidate.cost, store.property(n.edge, name)?)?,
-                None => Json::from(candidate.depth + 1),
-            };
-            scratch.add(384)?;
-            let id = arena.len();
-            arena.push(Prefix {
-                parent: candidate.id,
-                node: n.node,
-                edge: Some(n.edge),
-            });
-            queue.push(Reverse(Candidate {
-                cost,
-                depth: candidate.depth + 1,
-                id,
-            }));
-        }
-        store.hop(step, candidate.depth + 1, 1, arena.len() - old, before);
     }
     Ok(())
 }
