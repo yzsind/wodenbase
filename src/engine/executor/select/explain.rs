@@ -4248,7 +4248,15 @@ fn format_plan_tree_nodes(
                 planner::PhysicalPlan::GraphTableScan {
                     source, relation, ..
                 } => {
-                    format!("GraphTableScan on {} as {relation}", source.name)
+                    format!(
+                        "GraphTableScan on {} as {relation} [{}]{}",
+                        source.name,
+                        source.program.explain_shape(),
+                        stats
+                            .and_then(|s| s.graph(plan))
+                            .map(|t| t.tree())
+                            .unwrap_or_default()
+                    )
                 }
                 _ => "System table scan".into(),
             };
@@ -6007,6 +6015,17 @@ fn format_plan_json_node(
             } = plan
             {
                 json_string_field(out, &indent, "graph", &source.name.to_string());
+                json_string_field(
+                    out,
+                    &indent,
+                    "graph_program",
+                    &source.program.explain_shape(),
+                );
+                if let Some(trace) = stats.and_then(|s| s.graph(plan)) {
+                    if let Ok(value) = serde_json::to_string(trace) {
+                        out.push_str(&format!("{indent}  \"graph_runtime\": {value},\n"));
+                    }
+                }
                 json_string_field(out, &indent, "table_name", relation);
             }
             out.push_str(&format!(

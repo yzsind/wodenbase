@@ -1,7 +1,11 @@
 mod aggregate;
+mod bounded;
 mod distinct;
 mod intersection;
 mod ordered;
+mod prefix;
+mod ranked;
+mod reductions;
 mod shortest;
 use super::storage::{
     adjacency_batch_size, AdjacencyBounds, ElementRef, GraphStore, LabeledNeighbor, Neighbor,
@@ -11,20 +15,119 @@ use super::values::{self, eval, Bindings, Bound, Path};
 use super::*;
 use crate::graph::{Change, Element, Operator, PathMode, Pattern, Projection, Step};
 use serde_json::{Map, Value as Json};
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 use std::borrow::Cow;
+
+fn recheck_targets<'p>(
+    store: &mut GraphStore<'_>,
+    program: &'p Program,
+    position: usize,
+    rows: &mut Vec<Bindings<'p>>,
+    entries: &[ElementRef],
+) -> Result<bool, QueryError> {
+    let simple = match program.clauses[..position].split_last() {
+        Some((
+            Clause::Match {
+                optional: false,
+                patterns,
+                predicate,
+            },
+            prefix,
+        )) if prefix
+            .iter()
+            .all(|c| matches!(c, Clause::For(..) | Clause::ForJson(..))) =>
+        {
+            match patterns.as_slice() {
+                [p] if p.steps.is_empty() => p
+                    .start
+                    .variable
+                    .as_ref()
+                    .map(|name| (name, &p.start, predicate.as_ref())),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if !store.lock_targets(entries, simple.is_some())? {
+        return Ok(false);
+    }
+    let (name, element, predicate) = simple.expect("only single-node matches can be rechecked");
+    let mut keep = 0;
+    for i in 0..rows.len() {
+        let row = &rows[i];
+        let Some(Bound::Element(entry)) = row.get(name) else {
+            continue;
+        };
+        if store.lookup(entry.id)? == Some(*entry)
+            && match_element(store, &program.atoms, row, element, *entry)?.is_some()
+            && passes(store, &program.atoms, row, predicate)?
+        {
+            rows.swap(i, keep);
+            keep += 1;
+        }
+    }
+    rows.truncate(keep);
+    Ok(true)
+}
 
 pub(super) fn execute(
     store: &mut GraphStore<'_>,
     program: &Program,
+    row_goal: Option<usize>,
 ) -> Result<QueryResponse, QueryError> {
     let columns = program_columns(program);
-    let mut rows = vec![Bindings::new()];
+    let bounded = bounded::rows(store, program, row_goal)?;
+    if let Some(t) = &mut store.trace {
+        t.bounded_scans += u64::from(bounded.is_some());
+    }
+    let skip = if bounded.is_some() {
+        program.clauses.len()
+    } else {
+        0
+    };
+    let mut rows = bounded.unwrap_or_else(|| vec![Bindings::new()]);
     let mut weights = None;
     let mut affected = 0u64;
-    for clause in &program.clauses {
+    for (position, clause) in program.clauses.iter().enumerate().skip(skip) {
         crate::engine::cancel::check_cancelled()?;
         match clause {
+            Clause::ForTable(name, slot) => {
+                let Some(Expr::Subquery(query)) = program.atoms.get(*slot) else {
+                    return Err(invalid("Invalid GRAPH_TABLE seed SELECT"));
+                };
+                rows = relational::seed_rows(store, name, query)?;
+                if let Some(t) = &mut store.trace {
+                    t.seed_rows += rows.len() as u64;
+                }
+            }
+            Clause::ForJson(name, array) => {
+                let Json::String(text) = eval(store, &program.atoms, &Bindings::new(), array)?
+                else {
+                    return Err(invalid("FOR IN JSON expects JSON array text"));
+                };
+                // Bound the transient serde tree before allocating it. The
+                // per-binding reservation outlives this decoder workspace.
+                let mut temp = super::super::mem_budget::ScopedCharge::new(0);
+                temp.add(text.len().saturating_mul(64))?;
+                let list: Vec<Json> = serde_json::from_str(&text)
+                    .map_err(|_| invalid("FOR IN JSON expects a valid JSON array"))?;
+                let mut next = Vec::new();
+                for item in &list {
+                    check_input(item)?;
+                }
+                for row in &rows {
+                    for item in &list {
+                        let mut out = row.clone();
+                        out.insert(name, Bound::Scalar(item.clone()));
+                        reserve_binding(store, &out)?;
+                        next.push(out);
+                    }
+                }
+                if let Some(t) = &mut store.trace {
+                    t.seed_rows += next.len() as u64;
+                }
+                rows = next;
+            }
             Clause::For(name, list) => {
                 let mut next = Vec::new();
                 for row in &rows {
@@ -38,6 +141,9 @@ pub(super) fn execute(
                         row.insert(name, Bound::Scalar(value));
                         next.push(row);
                     }
+                }
+                if let Some(t) = &mut store.trace {
+                    t.seed_rows += next.len() as u64;
                 }
                 rows = next;
             }
@@ -89,6 +195,15 @@ pub(super) fn execute(
                     *optional,
                 )?;
             }
+            Clause::Merge(node) => {
+                for row in &mut rows {
+                    crate::engine::cancel::check_cancelled()?;
+                    let props = properties(store, &program.atoms, row, node)?;
+                    let (entry, inserted) = store.merge_node(&node.labels, props)?;
+                    bind_inserted(row, node, entry)?;
+                    affected += u64::from(inserted);
+                }
+            }
             Clause::Insert(patterns) => {
                 for row in &mut rows {
                     for pattern in patterns {
@@ -115,6 +230,27 @@ pub(super) fn execute(
             }
             Clause::Set(changes) | Clause::Remove(changes) => {
                 let set = matches!(clause, Clause::Set(_));
+                let mut targets = SmallVec::<[ElementRef; 4]>::new();
+                let mut budget = super::super::mem_budget::ScopedCharge::new(0);
+                for row in &rows {
+                    for change in changes {
+                        let (Change::Property { variable, .. } | Change::Label { variable, .. }) =
+                            change;
+                        if let Bound::Element(entry) = values::binding(row, variable)? {
+                            if targets.len() == targets.capacity() {
+                                budget.add(
+                                    targets
+                                        .len()
+                                        .saturating_mul(2 * std::mem::size_of::<ElementRef>()),
+                                )?;
+                            }
+                            targets.push(*entry);
+                        }
+                    }
+                }
+                targets.sort_unstable();
+                targets.dedup();
+                recheck_targets(store, program, position, &mut rows, &targets)?;
                 for row in &rows {
                     for change in changes {
                         let (variable, key, expression, label) = match change {
@@ -136,7 +272,7 @@ pub(super) fn execute(
                                         .transpose()?
                                 };
                                 check_scalar(value.as_ref())?;
-                                store.change(*entry, key, value, label)?;
+                                store.change_locked(*entry, key, value, label)?;
                                 affected += 1;
                             }
                             _ => {
@@ -150,12 +286,16 @@ pub(super) fn execute(
             }
             Clause::Delete { detach, variables } => {
                 let mut elements = HashSet::new();
+                let mut budget = super::super::mem_budget::ScopedCharge::new(0);
                 for row in &rows {
                     for variable in variables {
                         match values::binding(row, variable)? {
                             Bound::Null => (),
                             Bound::Element(entry) => {
-                                elements.insert(*entry);
+                                if !elements.contains(entry) {
+                                    budget.add(128)?;
+                                    elements.insert(*entry);
+                                }
                             }
                             _ => return Err(invalid("DELETE requires node or edge variables")),
                         }
@@ -163,11 +303,29 @@ pub(super) fn execute(
                 }
                 // Explicitly selected edges are removed before their endpoints.
                 let mut elements: Vec<_> = elements.into_iter().collect();
+                elements.sort_unstable();
+                if recheck_targets(store, program, position, &mut rows, &elements)? {
+                    let live: HashSet<_> = rows
+                        .iter()
+                        .flat_map(|row| {
+                            variables.iter().filter_map(|var| match row.get(var) {
+                                Some(Bound::Element(e)) => Some(*e),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    elements.retain(|entry| live.contains(entry));
+                }
                 elements.sort_unstable_by_key(|entry| (entry.node(), entry.id));
+                let mut removed = HashSet::new();
                 for entry in elements {
-                    if store.delete(entry, *detach)? {
+                    if store.delete_locked(entry, *detach, &mut removed)? {
+                        removed.insert(entry.id);
                         affected += 1;
                     }
+                }
+                for row in &mut rows {
+                    row.invalidate(&removed);
                 }
             }
         }
@@ -188,11 +346,7 @@ pub(super) fn execute(
         })
         .transpose()?
         .unwrap_or(u64::MAX);
-    if projection
-        .items
-        .iter()
-        .any(|(expr, _)| matches!(expr, Expression::Count(_) | Expression::CountDistinct(_)))
-    {
+    if projection.items.iter().any(|(expr, _)| expr.is_aggregate()) {
         return grouped_result(
             store,
             &program.atoms,
@@ -308,9 +462,14 @@ fn grouped_result(
     }
     let mut distinct_counts = crate::util::fast_hash::ah_hash_set();
     let mut counts = Vec::new();
+    let mut reductions = Vec::new();
+    let mut states = Vec::<reductions::Accumulator>::new();
     let mut keys = Vec::new();
     for (slot, (expr, _)) in projection.items.iter().enumerate() {
-        if let Expression::CountDistinct(arg) = expr {
+        if let Expression::Reduce(kind, arg) = expr {
+            reductions.push((slot, *kind, arg.as_ref()));
+            collect_properties(arg, &mut variables, &mut fields);
+        } else if let Expression::CountDistinct(arg) = expr {
             counts.push((slot, Some(arg.as_ref()), true));
             collect_properties(arg, &mut variables, &mut fields);
         } else if let Expression::Count(argument) = expr {
@@ -324,7 +483,21 @@ fn grouped_result(
         }
     }
     let empty = vec![Json::from(0); columns.len()];
+    let add_states = |states: &mut Vec<reductions::Accumulator>,
+                      store: &mut GraphStore<'_>|
+     -> Result<(), QueryError> {
+        if !reductions.is_empty() {
+            store.charge(
+                reductions
+                    .len()
+                    .saturating_mul(2 * std::mem::size_of::<reductions::Accumulator>()),
+            )?;
+            states.resize_with(states.len() + reductions.len(), Default::default);
+        }
+        Ok(())
+    };
     if keys.is_empty() {
+        add_states(&mut states, store)?;
         groups.push(empty.clone());
     }
     for (batch, window) in rows.chunks(512).enumerate() {
@@ -356,10 +529,15 @@ fn grouped_result(
                     for ((slot, _), value) in keys.iter().zip(key) {
                         values[*slot] = value;
                     }
+                    add_states(&mut states, store)?;
                     groups.push(values);
                     index
                 }
             };
+            for (n, (_, kind, arg)) in reductions.iter().enumerate() {
+                let v = eval(store, atoms, row, arg)?;
+                states[index * reductions.len() + n].add(*kind, v, store)?;
+            }
             let group = &mut groups[index];
             for &(slot, arg, distinct) in &counts {
                 if distinct {
@@ -403,10 +581,24 @@ fn grouped_result(
                 };
                 if present {
                     group[slot] = Json::from(
-                        group[slot].as_i64().unwrap()
-                            + weights.map_or(1, |w| w[batch * 512 + offset]),
+                        group[slot]
+                            .as_i64()
+                            .unwrap()
+                            .checked_add(weights.map_or(1, |w| w[batch * 512 + offset]))
+                            .ok_or_else(|| invalid("GQL COUNT overflow"))?,
                     );
                 }
+            }
+        }
+    }
+    if !reductions.is_empty() {
+        let mut states = states.into_iter();
+        for group in &mut groups {
+            for &(slot, kind, _) in &reductions {
+                group[slot] = states
+                    .next()
+                    .expect("one state per grouped reduction")
+                    .finish(kind)?;
             }
         }
     }
@@ -589,6 +781,7 @@ impl GraphProjection<'_> {
         let txn = store.txn;
         let middle = (rows.len() / 2).div_ceil(1024) * 1024;
         let (left, right) = rows.split_at(middle);
+        let attach_profile = store.worker_profile();
         crate::util::thread_spawn::scope(|scope| {
             let task = crate::util::thread_spawn::Builder::new()
                 .stack_size(2 * 1024 * 1024)
@@ -596,18 +789,19 @@ impl GraphProjection<'_> {
                     let _lease = worker;
                     context.run(db, || {
                         let mut store = GraphStore::new(db, table, txn)?;
+                        attach_profile(&mut store)?;
                         let result = project_slice(self, &mut store, right)?;
-                        Ok::<_, QueryError>((result, store.into_charge()))
+                        Ok::<_, QueryError>((result, store.into_worker_usage()))
                     })
                 });
             let Ok(task) = task else {
                 return project_slice(self, store, rows);
             };
             let mut result = project_slice(self, store, left)?;
-            let (mut right, charge) = task
+            let (mut right, usage) = task
                 .join()
                 .map_err(|_| invalid("Graph projection worker failed"))??;
-            store.retain_worker_charge(charge);
+            store.retain_worker_usage(usage);
             result.append(&mut right);
             Ok(result)
         })
@@ -708,18 +902,19 @@ impl GraphProjection<'_> {
                         .iter()
                         .map(|(expr, _)| eval(store, atoms, row, expr))
                         .collect::<Result<Vec<_>, _>>()?;
-                    if projection.distinct
-                        && !seen.insert(
-                            serde_json::to_vec(
-                                &projected
-                                    .iter()
-                                    .map(values::distinct_value)
-                                    .collect::<Vec<_>>(),
-                            )
-                            .map_err(|_| invalid("Cannot encode DISTINCT graph result"))?,
+                    if projection.distinct {
+                        let key = serde_json::to_vec(
+                            &projected
+                                .iter()
+                                .map(values::distinct_value)
+                                .collect::<Vec<_>>(),
                         )
-                    {
-                        continue;
+                        .map_err(|_| invalid("Cannot encode DISTINCT graph result"))?;
+                        let bytes = key.capacity() + 48;
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        store.charge(bytes)?;
                     }
                     let order = if wire_order {
                         Vec::new()
@@ -837,7 +1032,10 @@ fn json_size(value: &Json) -> usize {
         }
 }
 
-fn reserve_binding(store: &mut GraphStore<'_>, row: &Bindings<'_>) -> Result<(), QueryError> {
+pub(super) fn reserve_binding(
+    store: &mut GraphStore<'_>,
+    row: &Bindings<'_>,
+) -> Result<(), QueryError> {
     let bytes = row
         .iter()
         .map(|(_, binding)| {
@@ -848,6 +1046,7 @@ fn reserve_binding(store: &mut GraphStore<'_>, row: &Bindings<'_>) -> Result<(),
                     Bound::Path(path) => {
                         std::mem::size_of_val(path.edges.as_slice())
                             + std::mem::size_of_val(path.nodes.as_slice())
+                            + path.cost.as_deref().map_or(0, json_size)
                     }
                     _ => 0,
                 }
@@ -937,8 +1136,8 @@ fn degree_count<'p>(
                 }
             }
         }
-        let size = adjacency_batch_size(store.txn);
-        for roots in anchors.chunks(ADJACENCY_WINDOW_SIZE) {
+        let size = adjacency_batch_size(store);
+        for roots in anchors.chunks(ADJACENCY_WINDOW_SIZE.min(4 * size)) {
             let batches = store.adjacent_window(
                 roots,
                 step.direction,
@@ -1159,7 +1358,9 @@ fn match_fixed_walk<'p>(
                 break;
             }
         }
+        let (before, input) = (store.examined(), frontier.len());
         frontier = expand_frontier(store, atoms, &frontier, step)?;
+        store.hop(step, 1, input, frontier.len(), before);
         if frontier.is_empty() {
             break;
         }
@@ -1224,14 +1425,16 @@ fn expand_frontier<'p>(
         for (chunk, lease) in chunks.zip(workers) {
             let table = table.clone();
             let context = super::super::select::execution_context::ExecutionContext::capture(txn);
+            let attach_profile = store.worker_profile();
             let job = crate::util::thread_spawn::Builder::new()
                 .stack_size(2 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let _lease = lease;
                     context.run(db, || {
                         let mut local = GraphStore::new(db, table, txn)?;
+                        attach_profile(&mut local)?;
                         let matches = expand_fixed_vertices(&mut local, atoms, chunk, step)?;
-                        Ok::<_, QueryError>((matches, local.examined(), local.into_charge()))
+                        Ok::<_, QueryError>((matches, local.examined(), local.into_worker_usage()))
                     })
                 });
             tasks.push((chunk, job));
@@ -1240,11 +1443,11 @@ fn expand_frontier<'p>(
         for (chunk, task) in tasks {
             match task {
                 Ok(task) => {
-                    let (rows, edges, charge) = task
+                    let (rows, edges, usage) = task
                         .join()
                         .map_err(|_| invalid("Graph traversal worker failed"))??;
                     store.add_worker_edges(edges)?;
-                    store.retain_worker_charge(charge);
+                    store.retain_worker_usage(usage);
                     result.extend(rows);
                 }
                 Err(_) => result.extend(expand_fixed_vertices(store, atoms, chunk, step)?),
@@ -1289,9 +1492,9 @@ fn expand_fixed_vertices<'p>(
     } else {
         AdjacencyBounds::default()
     };
-    let batch_size = adjacency_batch_size(store.txn);
+    let batch_size = adjacency_batch_size(store);
     let mut out = Vec::new();
-    for roots in starts.chunks(ADJACENCY_WINDOW_SIZE) {
+    for roots in starts.chunks(ADJACENCY_WINDOW_SIZE.min(4 * batch_size)) {
         let anchors: Vec<_> = roots.iter().map(|(id, _)| *id).collect();
         let batches = store.adjacent_window(&anchors, step.direction, false, batch_size, bounds)?;
         for (roots, batch) in roots.chunks(batch_size).zip(batches) {
@@ -1410,7 +1613,7 @@ fn expand_labeled_vertices<'p>(
         },
         _ => None,
     };
-    let batch_size = adjacency_batch_size(store.txn);
+    let batch_size = adjacency_batch_size(store);
     for roots in starts.chunks(batch_size) {
         let anchors = roots.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let narrowed = if let Some((field, op, cutoff)) = &range {
@@ -1680,8 +1883,8 @@ fn optional_bind<'p>(row: &mut Bindings<'p>, variable: Option<&'p String>) {
 struct Walk<'p> {
     row: Bindings<'p>,
     node: u64,
-    nodes: SmallVec<[u64; 5]>,
-    edges: SmallVec<[ElementRef; 4]>,
+    depth: usize,
+    prefix: usize,
 }
 
 fn match_pattern<'p>(
@@ -1721,6 +1924,26 @@ fn match_pattern<'p>(
             }
             continue;
         }
+        if let PathMode::Ranked {
+            constraint,
+            count,
+            weight,
+        } = &pattern.mode
+        {
+            ranked::search(
+                store,
+                atoms,
+                &row,
+                start,
+                pattern,
+                predicate,
+                constraint,
+                *count,
+                weight.as_deref(),
+                &mut out,
+            )?;
+            continue;
+        }
         if let Some(path) = shortest::bound_path(store, pattern, &row, start)? {
             if let Some(path) = path {
                 let mut row = row.into_owned();
@@ -1736,24 +1959,33 @@ fn match_pattern<'p>(
             }
             continue;
         }
+        let mut arena = prefix::Arena::new(pattern, start.id)?;
         let mut frontier = vec![Walk {
             row: row.into_owned(),
             node: start.id,
-            nodes: smallvec![start.id],
-            edges: SmallVec::new(),
+            depth: 0,
+            prefix: 0,
         }];
         for step in &pattern.steps {
             let simple_shortest = pattern.shortest
                 && pattern.steps.len() == 1
                 && pattern.mode == PathMode::Walk
                 && step.quantified;
-            frontier = expand(store, atoms, frontier, step, pattern.mode, simple_shortest)?;
+            frontier = expand(
+                store,
+                atoms,
+                frontier,
+                step,
+                &pattern.mode,
+                simple_shortest,
+                &mut arena,
+            )?;
             if frontier.is_empty() {
                 break;
             }
         }
         if pattern.shortest {
-            frontier.sort_by_key(|walk| walk.edges.len());
+            frontier.sort_by_key(|walk| walk.depth);
         }
         let mut selected = HashSet::new();
         for mut walk in frontier {
@@ -1761,18 +1993,22 @@ fn match_pattern<'p>(
                 continue;
             }
             if let Some(name) = &pattern.path {
-                let path = Bound::Path(Path {
-                    nodes: walk.nodes.into_vec(),
-                    edges: walk.edges.into_vec(),
-                });
+                let path = Bound::Path(prefix::materialize(
+                    &arena.links,
+                    walk.prefix,
+                    walk.depth,
+                    None,
+                ));
                 if !bind(&mut walk.row, name, path) {
                     continue;
                 }
             }
+            // Trailing WHERE filters the selected path. It cannot nominate
+            // another, longer path to the same destination.
+            if pattern.shortest {
+                selected.insert(walk.node);
+            }
             if passes(store, atoms, &walk.row, predicate)? {
-                if pattern.shortest {
-                    selected.insert(walk.node);
-                }
                 reserve_binding(store, &walk.row)?;
                 out.push(walk.row);
             }
@@ -1788,12 +2024,12 @@ struct ElementProof {
     predicate: bool,
 }
 
-fn start_nodes(
+fn start_nodes<'p>(
     store: &mut GraphStore<'_>,
     atoms: &[Expr],
     row: &Bindings<'_>,
-    element: &Element,
-    predicate: Option<&Expression>,
+    element: &'p Element,
+    predicate: Option<&'p Expression>,
 ) -> Result<(Vec<ElementRef>, ElementProof), QueryError> {
     let unconstrained = ElementProof::default();
     if let Some(bound) = element.variable.as_ref().and_then(|name| row.get(name)) {
@@ -1803,26 +2039,80 @@ fn start_nodes(
             _ => Err(invalid("Node pattern variable must bind a node")),
         };
     }
-    let constraint = predicate
-        .and_then(|expr| find_constraint(expr, element.variable.as_deref(), row))
-        .or_else(|| {
-            element
-                .predicate
-                .as_ref()
-                .and_then(|expr| find_constraint(expr, element.variable.as_deref(), row))
-        });
-    if let Some((key, expression)) = constraint {
-        let value = eval(store, atoms, row, expression)?;
+    let mut best = None;
+    let mut best_rank = 0;
+    let mut composite = Map::new();
+    let mut consider = |key: Option<&'p str>,
+                        expr: &Expression,
+                        slot: Option<usize>|
+     -> Result<bool, QueryError> {
+        // Never pre-evaluate a cast, a graph read or an expression with
+        // observable errors. The ordinary evaluator owns short-circuiting.
+        if !matches!(expr, Expression::Atom(_))
+            && !matches!(expr, Expression::Variable(name) if matches!(row.get(name), Some(Bound::Scalar(_)|Bound::Null)))
+            && !matches!(expr, Expression::Property(name,_) if matches!(row.get(name),Some(Bound::Scalar(Json::Object(_))|Bound::Null)))
+        {
+            return Ok(false);
+        }
+        let Ok(mut value) = eval(store, atoms, row, expr) else {
+            return Ok(false);
+        };
+        if value.is_f64() {
+            value = values::distinct_value(&value);
+        }
+        let rank = if let Some(key) = key {
+            let rank = store.seek_rank(&element.labels, key, &value)?;
+            if rank < 2 && best_rank < 2 && store.has_composite(&element.labels, key) {
+                composite.insert(key.to_owned(), value.clone());
+            }
+            rank
+        } else {
+            3
+        };
+        if rank > best_rank {
+            best_rank = rank;
+            best = Some((key, value, slot));
+        }
+        Ok(true)
+    };
+    let mut safe = true;
+    for (slot, (key, expr)) in element.properties.iter().enumerate() {
+        if !consider(Some(key), expr, Some(slot))? {
+            safe = false;
+            break;
+        }
+    }
+    if let Some(name) = element.variable.as_deref() {
+        for expr in [element.predicate.as_ref(), predicate]
+            .into_iter()
+            .flatten()
+        {
+            if !safe {
+                break;
+            }
+            safe = visit_equalities(expr, name, &mut consider)?;
+        }
+    }
+    if best_rank < 2 && composite.len() >= 2 {
+        if let Some(nodes) = store.composite_candidates(&element.labels, &composite)? {
+            return Ok((nodes, unconstrained));
+        }
+    }
+    if let Some((key, value, slot)) = best {
         if let Some(key) = key {
-            let (nodes, label, _) = store.node_candidates(&element.labels, Some((key, &value)))?;
+            let (nodes, label, exact) =
+                store.node_candidates(&element.labels, Some((key, &value)))?;
             return Ok((
                 nodes,
                 ElementProof {
                     label,
-                    property: None,
+                    property: slot.filter(|_| exact),
                     predicate: false,
                 },
             ));
+        }
+        if let Some(t) = &mut store.trace {
+            t.id_probes += 1;
         }
         return if let Some(id) = value.as_str().and_then(|value| value.parse().ok()) {
             Ok((store.lookup(id)?.into_iter().collect(), unconstrained))
@@ -1830,78 +2120,46 @@ fn start_nodes(
             Ok((Vec::new(), unconstrained))
         };
     }
-    if let Some((slot, (key, expression))) = element
-        .properties
-        .iter()
-        .enumerate()
-        .find(|(_, (_, expression))| ready(expression, row))
-    {
-        let value = eval(store, atoms, row, expression)?;
-        let (nodes, label, exact) = store.node_candidates(&element.labels, Some((key, &value)))?;
-        return Ok((
-            nodes,
-            ElementProof {
-                label,
-                property: exact.then_some(slot),
-                predicate: false,
-            },
-        ));
-    }
     let (nodes, label, _) = store.node_candidates(&element.labels, None)?;
     Ok((
         nodes,
         ElementProof {
             label,
-            property: None,
-            predicate: false,
+            ..unconstrained
         },
     ))
 }
 
-fn find_constraint<'a>(
+// Stop at the first conjunct that may throw. Filtering on later terms could
+// otherwise turn a required evaluation error into an empty result.
+fn visit_equalities<'a>(
     expr: &'a Expression,
-    variable: Option<&str>,
-    row: &Bindings<'_>,
-) -> Option<(Option<&'a str>, &'a Expression)> {
-    let variable = variable?;
+    variable: &str,
+    consider: &mut impl FnMut(
+        Option<&'a str>,
+        &'a Expression,
+        Option<usize>,
+    ) -> Result<bool, QueryError>,
+) -> Result<bool, QueryError> {
     match expr {
-        Expression::Binary(a, Operator::And, b) => find_constraint(a, Some(variable), row)
-            .or_else(|| find_constraint(b, Some(variable), row)),
+        Expression::Binary(a, Operator::And, b) => Ok(
+            visit_equalities(a, variable, consider)? && visit_equalities(b, variable, consider)?
+        ),
         Expression::Binary(a, Operator::Eq, b) => {
-            let key = |expr: &'a Expression| match expr {
-                Expression::Property(name, key) if name == variable => Some(Some(key.as_str())),
-                Expression::ElementId(name) if name == variable => Some(None),
-                _ => None,
-            };
-            if let Some(key) = key(a).filter(|_| ready(b, row)) {
-                Some((key, b))
-            } else {
-                key(b)
-                    .filter(|_| ready(a, row))
-                    .map(|key| (key, a.as_ref()))
+            for (lhs, rhs) in [(a, b), (b, a)] {
+                match lhs.as_ref() {
+                    Expression::Property(name, key) if name == variable => {
+                        return consider(Some(key), rhs, None)
+                    }
+                    Expression::ElementId(name) if name == variable => {
+                        return consider(None, rhs, None)
+                    }
+                    _ => (),
+                }
             }
+            Ok(false)
         }
-        _ => None,
-    }
-}
-
-fn ready(expr: &Expression, row: &Bindings<'_>) -> bool {
-    match expr {
-        Expression::Count(_) | Expression::CountDistinct(_) => false,
-        Expression::Atom(_) => true,
-        Expression::Record(fields) => fields.iter().all(|(_, expr)| ready(expr, row)),
-        Expression::In(value, entries) => {
-            ready(value, row) && entries.iter().all(|e| ready(e, row))
-        }
-        Expression::Variable(name)
-        | Expression::Property(name, _)
-        | Expression::ElementId(name)
-        | Expression::HasLabel(name, _)
-        | Expression::PathLength(name) => row.contains_key(name),
-        Expression::Cast(expr, _) | Expression::Not(expr) | Expression::IsNull(expr, _) => {
-            ready(expr, row)
-        }
-        Expression::Binary(a, _, b) => ready(a, row) && ready(b, row),
+        _ => Ok(false),
     }
 }
 
@@ -1944,9 +2202,10 @@ fn expand_vertices<'p>(
             if depth == step.upper {
                 break;
             }
+            let before = store.examined();
             let mut next = Vec::new();
-            let batch_size = adjacency_batch_size(store.txn);
-            for window in frontier.chunks(ADJACENCY_WINDOW_SIZE) {
+            let batch_size = adjacency_batch_size(store);
+            for window in frontier.chunks(ADJACENCY_WINDOW_SIZE.min(4 * batch_size)) {
                 let prefetched = store.adjacent_window(
                     window,
                     step.direction,
@@ -1981,6 +2240,7 @@ fn expand_vertices<'p>(
                     }
                 }
             }
+            store.hop(step, depth + 1, frontier.len(), next.len(), before);
             if next.is_empty() {
                 break;
             }
@@ -1995,12 +2255,12 @@ fn expand<'p>(
     atoms: &[Expr],
     walks: Vec<Walk<'p>>,
     step: &'p Step,
-    mode: PathMode,
+    mode: &PathMode,
     simple_shortest: bool,
+    arena: &mut prefix::Arena,
 ) -> Result<Vec<Walk<'p>>, QueryError> {
     let mut output = Vec::new();
     for walk in walks {
-        let prefix = walk.edges.len();
         let mut visited = HashSet::new();
         if simple_shortest {
             visited.insert((walk.node, 0));
@@ -2020,36 +2280,42 @@ fn expand<'p>(
             || step.node.predicate.is_some();
         for depth in 0..=step.upper {
             let mut next = Vec::new();
+            let (before, input) = (store.examined(), frontier.len());
             if bind_endpoint && depth >= step.lower && frontier.len() >= 16 {
                 store.preload_reached_nodes(frontier.iter().map(|walk| walk.node))?;
             }
             for walk in frontier {
                 if depth >= step.lower {
-                    let matched = if bind_endpoint {
-                        match store.lookup(walk.node)? {
-                            Some(node) => match_element(store, atoms, &walk.row, &step.node, node)?,
-                            None => None,
-                        }
-                    } else {
-                        Some(Cow::Borrowed(&walk.row))
-                    };
-                    if let Some(mut row) = matched {
-                        let group_matched = !step.quantified
-                            || step.edge.variable.as_ref().is_none_or(|name| {
-                                bind(
-                                    row.to_mut(),
-                                    name,
-                                    Bound::Group(walk.edges[prefix..].to_vec()),
-                                )
-                            });
-                        if group_matched {
+                    // The group belongs to this depth only, not the walk
+                    // that will be expanded at the next depth.
+                    let mut endpoint = Cow::Borrowed(&walk.row);
+                    let compatible = !step.quantified
+                        || step.edge.variable.as_ref().is_none_or(|name| {
+                            bind(
+                                endpoint.to_mut(),
+                                name,
+                                Bound::Group(arena.group(walk.prefix, depth)),
+                            )
+                        });
+                    if compatible {
+                        let matched = if bind_endpoint {
+                            match store.lookup(walk.node)? {
+                                Some(node) => {
+                                    match_element(store, atoms, &endpoint, &step.node, node)?
+                                }
+                                None => None,
+                            }
+                        } else {
+                            Some(Cow::Borrowed(endpoint.as_ref()))
+                        };
+                        if let Some(row) = matched {
                             reserve_binding(store, &row)?;
                             let finished = simple_shortest && target == Some(walk.node);
                             output.push(Walk {
                                 row: row.into_owned(),
                                 node: walk.node,
-                                nodes: walk.nodes.clone(),
-                                edges: walk.edges.clone(),
+                                prefix: walk.prefix,
+                                depth: walk.depth,
                             });
                             if finished {
                                 return Ok(output);
@@ -2061,9 +2327,7 @@ fn expand<'p>(
                     continue;
                 }
                 for neighbor in store.adjacent(walk.node, step.direction)? {
-                    if (mode == PathMode::Trail && walk.edges.contains(&neighbor.edge))
-                        || (mode == PathMode::Acyclic && walk.nodes.contains(&neighbor.node))
-                    {
+                    if prefix::repeats(&arena.links, walk.prefix, mode, &neighbor) {
                         continue;
                     }
                     let Some(edge_row) =
@@ -2086,16 +2350,16 @@ fn expand<'p>(
                     } else {
                         edge_row.into_owned()
                     };
-                    let mut candidate = Walk {
+                    next.push(Walk {
                         row,
                         node,
-                        nodes: walk.nodes.clone(),
-                        edges: walk.edges.clone(),
-                    };
-                    candidate.nodes.push(node);
-                    candidate.edges.push(neighbor.edge);
-                    next.push(candidate);
+                        prefix: arena.push(walk.prefix, node, Some(neighbor.edge))?,
+                        depth: walk.depth + 1,
+                    });
                 }
+            }
+            if depth < step.upper {
+                store.hop(step, depth + 1, input, next.len(), before);
             }
             frontier = next;
             if frontier.is_empty() {
@@ -2175,6 +2439,18 @@ fn bind<'p>(row: &mut Bindings<'p>, name: &'p str, value: Bound) -> bool {
     }
     row.insert(name, value);
     true
+}
+
+fn check_input(item: &Json) -> Result<(), QueryError> {
+    crate::engine::cancel::check_cancelled()?;
+    if let Json::Object(fields) = item {
+        for value in fields.values() {
+            check_scalar(Some(value))?;
+        }
+        Ok(())
+    } else {
+        check_scalar(Some(item))
+    }
 }
 
 fn check_scalar(value: Option<&Json>) -> Result<(), QueryError> {

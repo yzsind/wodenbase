@@ -17,6 +17,7 @@ pub(super) enum Bound {
 pub(super) struct Path {
     pub nodes: Vec<u64>,
     pub edges: Vec<ElementRef>,
+    pub cost: Option<Box<Json>>,
 }
 
 #[derive(Clone)]
@@ -43,6 +44,23 @@ impl<'p> Bindings<'p> {
         self.0.push((name, value));
     }
 
+    pub fn invalidate(&mut self, removed: &HashSet<u64>) {
+        for (_, value) in &mut self.0 {
+            let stale = match value {
+                Bound::Element(e) => removed.contains(&e.id),
+                Bound::Group(edges) => edges.iter().any(|e| removed.contains(&e.id)),
+                Bound::Path(path) => {
+                    path.nodes.iter().any(|n| removed.contains(n))
+                        || path.edges.iter().any(|e| removed.contains(&e.id))
+                }
+                Bound::Null | Bound::Scalar(_) => false,
+            };
+            if stale {
+                *value = Bound::Null;
+            }
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &(&'p str, Bound)> {
         self.0.iter()
     }
@@ -55,8 +73,8 @@ pub(super) fn eval(
     expr: &Expression,
 ) -> Result<Json, QueryError> {
     match expr {
-        Expression::Count(_) | Expression::CountDistinct(_) => {
-            Err(invalid("COUNT requires a grouped RETURN projection"))
+        Expression::Reduce(..) | Expression::Count(_) | Expression::CountDistinct(_) => {
+            Err(invalid("Aggregate requires a grouped RETURN projection"))
         }
         Expression::Atom(index) => {
             let atom = atoms
@@ -119,6 +137,15 @@ pub(super) fn eval(
             Bound::Null => Ok(Json::Null),
             Bound::Element(entry) => Ok(Json::String(entry.id.to_string())),
             _ => Err(invalid("ELEMENT_ID requires a node or an edge")),
+        },
+        Expression::PathCost(name) => match binding(row, name)? {
+            Bound::Null => Ok(Json::Null),
+            Bound::Path(path) => Ok(path
+                .cost
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| Json::from(path.edges.len()))),
+            _ => Err(invalid("PATH_COST requires a path")),
         },
         Expression::PathLength(name) => match binding(row, name)? {
             Bound::Null => Ok(Json::Null),
@@ -199,7 +226,7 @@ pub(super) fn truth(value: &Json) -> Result<Option<bool>, QueryError> {
     }
 }
 
-fn scalar(value: Value) -> Result<Json, QueryError> {
+pub(super) fn scalar(value: Value) -> Result<Json, QueryError> {
     Ok(match value {
         Value::Null => Json::Null,
         Value::Int(value) => Json::from(value),

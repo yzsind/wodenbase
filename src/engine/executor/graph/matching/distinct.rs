@@ -92,7 +92,7 @@ pub(super) fn targets<'p>(
         }
         let mut next = Vec::new();
         let mut next_set = ah_hash_set();
-        for batch in frontier.chunks(adjacency_batch_size(store.txn)) {
+        for batch in frontier.chunks(adjacency_batch_size(store)) {
             let hits = store.labeled_adjacency(
                 batch,
                 step.direction,

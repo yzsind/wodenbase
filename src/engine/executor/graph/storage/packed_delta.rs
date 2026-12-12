@@ -287,12 +287,9 @@ impl GraphStore<'_> {
             source.txn,
         )? {
             if let Some(row) = source.read_at(rid, source.txn)? {
-                let descriptor: Descriptor = decode(&row.values[PAYLOAD])?;
-                if descriptor.version != crate::storage::format_versions::GRAPH_STORAGE_VERSION {
-                    return Err(invalid("Unsupported graph projection format"));
-                }
+                let descriptor =
+                    decode_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
                 if descriptor.state != ObjectState::Public
-                    || descriptor.generation != self.table.active_generation
                     || descriptor.spec.node != element.node()
                     || change.is_some_and(|(field, label)| {
                         if label {
@@ -331,13 +328,47 @@ impl GraphStore<'_> {
         unique.sort_unstable();
         unique.dedup();
         let mut deltas = ah_hash_map();
-        for id in unique {
-            if deltas.contains_key(&id) {
-                continue;
+        if unique.is_empty() {
+            return Ok(Some(deltas));
+        }
+        let handle = self
+            .db
+            .cached_index_handle(self.table.id, PROJECTION_DELTA_INDEX)?;
+        // One bounded lookup per batch. An old physical index entry can
+        // outlive its heap version, so recheck the visible owner and member.
+        let mut work = self.projection_charge.sibling();
+        let size = unique.len().min(256).min(work.remaining() / 384);
+        if size == 0 || work.add(size * 384).is_err() {
+            crate::engine::cancel::check_cancelled()?;
+            return Ok(None);
+        }
+        for batch in unique.chunks(size) {
+            crate::engine::cancel::check_cancelled()?;
+            let keys = batch
+                .iter()
+                .map(|&id| IndexKey(smallvec![KeyPart::UInt(owner), KeyPart::UInt(id)]))
+                .collect::<Vec<_>>();
+            if let Some(t) = &mut self.trace {
+                t.delta_batches += 1;
             }
-            let key = IndexKey(smallvec![KeyPart::UInt(owner), KeyPart::UInt(id)]);
-            for rid in self.prefix(PROJECTION_DELTA_INDEX, key, self.txn)? {
+            let entries = self.db.lookup_index_entries_many_visible_with_handle(
+                &handle,
+                &self.table,
+                self.index(PROJECTION_DELTA_INDEX),
+                &keys,
+                self.txn,
+            )?;
+            for (_, rid) in entries {
                 if let Some(row) = self.read_at(rid, self.txn)? {
+                    if uint(&row.values[ROLE])? != PROJECTION_DELTA
+                        || uint(&row.values[B])? != owner
+                    {
+                        continue;
+                    }
+                    let id = uint(&row.values[A])?;
+                    if batch.binary_search(&id).is_err() || deltas.contains_key(&id) {
+                        continue;
+                    }
                     if let Value::Json(bytes) = &row.values[PAYLOAD] {
                         if !self
                             .reserve_projection(bytes.len().saturating_mul(8).saturating_add(128))

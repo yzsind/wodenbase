@@ -56,6 +56,10 @@ struct GraphTableBatchStream<'a> {
     txn: TxnView,
     descriptor: &'a Arc<crate::storage::TableSchema>,
     program: &'a crate::graph::Program,
+    row_goal: Option<usize>,
+    trace_key: Option<crate::planner::PlanNodeId>,
+    filter: Option<&'a Expr>,
+    columns: &'a [crate::types::Column],
     schema: Arc<BatchSchema>,
     pending: Option<GraphTableBatchRows>,
 }
@@ -82,6 +86,10 @@ impl BatchOperator for GraphTableBatchStream<'_> {
                 self.descriptor,
                 self.program,
                 self.txn,
+                self.filter,
+                self.columns,
+                self.row_goal,
+                self.trace_key,
             )?;
             self.pending = Some(GraphTableBatchRows {
                 rows: rows.into_iter(),
@@ -116,6 +124,7 @@ pub(super) fn try_build_graph_table_batch<'a>(
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let PhysicalPlan::GraphTableScan {
         source,
+        row_goal,
         descriptor,
         relation,
         columns,
@@ -132,6 +141,10 @@ pub(super) fn try_build_graph_table_batch<'a>(
         txn,
         descriptor,
         program: &source.program,
+        row_goal: row_goal.map(|g| g.resolve()),
+        trace_key: crate::engine::executor::select::analyze_stats::plan_key(plan),
+        filter: filter.as_ref(),
+        columns,
         schema: schema.clone(),
         pending: None,
     });
