@@ -819,10 +819,14 @@ impl Database {
             .iter()
             .any(|column| column.generated_expr.is_some());
         let mut prepared_rows = Vec::with_capacity(rows.len());
+        let mut tagged_temporal = false;
         for (row_index, mut values) in rows.into_iter().enumerate() {
             coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
             if has_generated_columns {
                 materialize_generated_columns(&table, &mut values, None)?;
+            }
+            if !tagged_temporal && crate::storage::core::row_has_tagged_temporal(&table, &values) {
+                tagged_temporal = true;
             }
             if table.columns.iter().zip(&values).any(|(column, value)| {
                 column.auto_increment
@@ -847,6 +851,9 @@ impl Database {
                     values,
                 )?;
             }
+        }
+        if tagged_temporal {
+            self.mark_tagged_temporal(table.id)?;
         }
         // ODKU must resolve conflicts before checking the proposed row's
         // constraints. The consuming insert checks conflict-free prefixes;
@@ -968,12 +975,22 @@ impl Database {
                 } else {
                     Vec::new()
                 };
+            // Tagged (component-valid but calendar-invalid) temporal values in
+            // this batch disable calendar-function range pushdown for the
+            // table. The check rides on values the batch already coerced; no
+            // extra scan and no catalog write for ordinary data.
+            let mut tagged_temporal = false;
             for (row_index, values) in rows.iter_mut().enumerate() {
                 if !hints.rows_prepared {
                     coerce_row(&table, values).map_err(|err| err.with_input_row_number(row_index + 1))?;
                     if has_generated_columns {
                         materialize_generated_columns(&table, values, None)?;
                     }
+                }
+                if !tagged_temporal
+                    && crate::storage::core::row_has_tagged_temporal(&table, values)
+                {
+                    tagged_temporal = true;
                 }
                 if need_batch_unique_keys {
                     for (slot, index) in unique_indexes.iter().enumerate() {
@@ -994,6 +1011,9 @@ impl Database {
                 }
             }
             let prepared_rows = rows;
+            if tagged_temporal {
+                self.mark_tagged_temporal(table.id)?;
+            }
             // M4.B6 — batch constraint checks. Lifting the
             // NOT NULL / CHECK passes out of the per-row prep loop
             // amortises the small-but-hot fixed costs (column-set
@@ -1293,9 +1313,15 @@ impl Database {
                 values: Vec<Value>,
             }
             let mut prepared: Vec<Prepared> = Vec::with_capacity(rows.len());
+            let mut tagged_temporal = false;
             for (orig_idx, mut values) in rows.into_iter().enumerate() {
                 coerce_row(table, &mut values).map_err(|err| err.with_input_row_number(orig_idx + 1))?;
                 materialize_generated_columns(table, &mut values, None)?;
+                if !tagged_temporal
+                    && crate::storage::core::row_has_tagged_temporal(table, &values)
+                {
+                    tagged_temporal = true;
+                }
                 for index in table
                     .indexes
                     .iter()
@@ -1329,6 +1355,9 @@ impl Database {
                     storage_id: routed.storage_id,
                     values,
                 });
+            }
+            if tagged_temporal && mode == BulkInsertMode::User {
+                self.mark_tagged_temporal(table.id)?;
             }
 
             let value_payload_capacity = |value: &Value| match value {
@@ -1651,6 +1680,9 @@ impl Database {
             };
             let mut row_ids = Vec::with_capacity(rows.len());
             let mut prepared_rows = Vec::with_capacity(rows.len());
+            // Tagged temporal values in this bulk batch disable calendar
+            // range pushdown for the table; see the canonical INSERT path.
+            let mut tagged_temporal = false;
             if !skip_unique_check {
                 let mut batch_unique_keys = table
                     .indexes
@@ -1683,6 +1715,11 @@ impl Database {
                             ));
                         }
                     }
+                    if !tagged_temporal
+                        && crate::storage::core::row_has_tagged_temporal(&table, &values)
+                    {
+                        tagged_temporal = true;
+                    }
                     prepared_rows.push(values);
                 }
                 // M4.B6 — batch NOT NULL / CHECK; see canonical
@@ -1713,6 +1750,11 @@ impl Database {
                 for (row_index, mut values) in rows.into_iter().enumerate() {
                     coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
                     materialize_generated_columns(&table, &mut values, None)?;
+                    if !tagged_temporal
+                        && crate::storage::core::row_has_tagged_temporal(&table, &values)
+                    {
+                        tagged_temporal = true;
+                    }
                     prepared_rows.push(values);
                 }
                 // M4.B6 — skip_unique_check still needs NOT NULL /
@@ -1731,6 +1773,9 @@ impl Database {
                 }
                 self.check_not_null_constraints_batch(&table, &prepared_rows)?;
                 self.check_check_constraints_batch(&table, &prepared_rows)?;
+            }
+            if tagged_temporal && mode == BulkInsertMode::User {
+                self.mark_tagged_temporal(table.id)?;
             }
             let row_headers = vec![RowHeader::visible(txn.txn_id); prepared_rows.len()];
             let inserted = self.insert_mvcc_batch_externalized(
@@ -1955,9 +2000,15 @@ impl Database {
                 &mut rows,
             )?;
             let mut prepared_rows = Vec::with_capacity(rows.len());
+            let mut tagged_temporal = false;
             for (row_index, mut values) in rows.into_iter().enumerate() {
                 coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
                 materialize_generated_columns(&table, &mut values, None)?;
+                if !tagged_temporal
+                    && crate::storage::core::row_has_tagged_temporal(&table, &values)
+                {
+                    tagged_temporal = true;
+                }
                 prepared_rows.push(values);
             }
             // M4.B6 — heap-only LOAD DATA fast path still owes the
@@ -1976,6 +2027,9 @@ impl Database {
             }
             self.check_not_null_constraints_batch(&table, &prepared_rows)?;
             self.check_check_constraints_batch(&table, &prepared_rows)?;
+            if tagged_temporal {
+                self.mark_tagged_temporal(table.id)?;
+            }
 
             let row_headers = vec![RowHeader::visible(txn.txn_id); prepared_rows.len()];
             let inserted = self.insert_mvcc_batch_externalized(
@@ -3851,6 +3905,9 @@ impl Database {
             let base_values = &current.values;
             let mut new_values = apply_updates(base_values)?;
             coerce_updated_row(table, &mut new_values, changed_columns)?;
+            if crate::storage::core::row_has_tagged_temporal(table, &new_values) {
+                self.mark_tagged_temporal(table.id)?;
+            }
             materialize_generated_columns(table, &mut new_values, effective_changed_columns)?;
             crate::engine::rls::check_row(
                 self,
@@ -4297,6 +4354,9 @@ impl Database {
                 }
                 let mut new_values = apply_updates(&current.values)?;
                 coerce_row(table, &mut new_values)?;
+                if crate::storage::core::row_has_tagged_temporal(table, &new_values) {
+                    self.mark_tagged_temporal(table.id)?;
+                }
                 materialize_generated_columns(table, &mut new_values, None)?;
                 crate::engine::rls::check_row(
                     self,
