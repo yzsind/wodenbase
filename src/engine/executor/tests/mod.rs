@@ -29,6 +29,7 @@ mod lateral_index_bounds;
 mod mainstream_charsets;
 mod metadata_naming;
 mod monitoring_compatibility;
+mod order_by_nested_compat;
 mod p1_issues_20261203;
 mod pagination;
 mod parser_release_1121;
