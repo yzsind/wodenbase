@@ -72,6 +72,61 @@ fn innodb_strict_mode_is_session_writable_and_warns() {
     assert!(other_session.sysvars.innodb_strict_mode);
 }
 
+#[test]
+fn windowing_use_high_precision_is_registered_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut session,
+            "SELECT @@session.windowing_use_high_precision"
+        ),
+        Value::Int(1)
+    );
+
+    exec(
+        &engine,
+        &mut session,
+        "SET SESSION windowing_use_high_precision = FALSE",
+    )
+    .unwrap();
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut session,
+            "SELECT @@session.windowing_use_high_precision"
+        ),
+        Value::Int(0)
+    );
+    let QueryResponse::ResultSet(vars) = exec(
+        &engine,
+        &mut session,
+        "SHOW VARIABLES LIKE 'windowing_use_high_precision'",
+    )
+    .unwrap() else {
+        panic!("expected SHOW VARIABLES result set");
+    };
+    assert_eq!(
+        vars.rows,
+        vec![vec![
+            Value::String("windowing_use_high_precision".into()),
+            Value::String("OFF".into()),
+        ]]
+    );
+
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut session,
+            "SELECT @@global.windowing_use_high_precision"
+        ),
+        Value::Int(1)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // P0 — G1: SET PERSIST / SET PERSIST_ONLY + RESET PERSIST + persisted_variables
 // ---------------------------------------------------------------------------
