@@ -1182,6 +1182,17 @@ fn materialize_join_source_with_derived(
             table_ref,
             rs.columns.iter_mut().map(|column| &mut column.name),
         )?;
+        // A derived table publishes its inner output column labels: an outer
+        // reference keeps the derived column's spelling even when the outer
+        // query wrote the identifier with different case (MySQL metadata
+        // behavior). Unaliased parenthesized joins keep their leaf table
+        // namespace and query-spelling behavior.
+        if table_ref.name != "$nested_join_preserve" {
+            for column in &mut rs.columns {
+                column.source.canonical_metadata_name = true;
+                column.source.table = alias.clone();
+            }
+        }
         return Ok(MaterializedSource {
             alias: alias.clone(),
             // Keep the internal nested-join marker.  `source_to_plan_rows`
@@ -5807,6 +5818,16 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                 table,
                 columns.iter_mut().map(|column| &mut column.name),
             )?;
+            if table.name != "$nested_join_preserve" {
+                let table_alias = table
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| table.name.clone());
+                for column in &mut columns {
+                    column.source.canonical_metadata_name = true;
+                    column.source.table = table_alias.clone();
+                }
+            }
             let key = super::cte::next_inline_derived_name();
             table.alias.get_or_insert_with(|| table.name.clone());
             table.name = key.clone();
@@ -5861,6 +5882,17 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                     &join.table,
                     columns.iter_mut().map(|c| &mut c.name),
                 )?;
+                if join.table.name != "$nested_join_preserve" {
+                    let table_alias = join
+                        .table
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| join.table.name.clone());
+                    for column in &mut columns {
+                        column.source.canonical_metadata_name = true;
+                        column.source.table = table_alias.clone();
+                    }
+                }
                 let key = super::cte::next_inline_derived_name();
                 join.table
                     .alias
@@ -5898,6 +5930,16 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
             &table_ref,
             inner_columns.iter_mut().map(|column| &mut column.name),
         )?;
+        if table_ref.name != "$nested_join_preserve" {
+            let table_alias = table_ref
+                .alias
+                .clone()
+                .unwrap_or_else(|| table_ref.name.clone());
+            for column in &mut inner_columns {
+                column.source.canonical_metadata_name = true;
+                column.source.table = table_alias.clone();
+            }
+        }
         let plan = PhysicalPlan::CteScan {
             name: table_ref.name.clone(),
             alias: table_ref.alias.clone(),
@@ -7309,7 +7351,22 @@ fn rename_derived_response(
     crate::planner::apply_derived_column_aliases(
         table,
         columns.iter_mut().map(|column| &mut column.name),
-    )
+    )?;
+    // Derived table output columns are published names: outer references keep
+    // the inner column label spelling, and the protocol table metadata points
+    // at the derived alias (MySQL metadata behavior), so mark the materialised
+    // columns as canonical metadata names with the derived table alias.
+    if table.name != "$nested_join_preserve" {
+        let alias = table
+            .alias
+            .clone()
+            .unwrap_or_else(|| table.name.clone());
+        for column in columns {
+            column.source.canonical_metadata_name = true;
+            column.source.table = alias.clone();
+        }
+    }
+    Ok(())
 }
 
 fn cte_lookup_cache_candidate(stmt: &Select) -> bool {

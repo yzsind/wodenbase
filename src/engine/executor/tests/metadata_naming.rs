@@ -95,6 +95,50 @@ fn metadata_naming_user_tables_in_mysql_keep_query_spelling() {
 }
 
 #[test]
+fn metadata_naming_derived_tables_publish_inner_column_names() {
+    let dir = tempdir();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE derived_src (code VARCHAR(16), name VARCHAR(16), UserValue INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO derived_src VALUES ('a', 'b', 1)")
+        .unwrap();
+    for limit in [0, 1] {
+        for (body, expected) in [
+            (
+                "SELECT i.CODE, i.NAME FROM (SELECT * FROM derived_src) i",
+                vec!["code", "name"],
+            ),
+            (
+                "SELECT i.CODE FROM (SELECT code FROM derived_src) i",
+                vec!["code"],
+            ),
+            (
+                "SELECT i.code FROM (SELECT CODE FROM derived_src) i",
+                vec!["CODE"],
+            ),
+            (
+                "SELECT i.USERVALUE FROM (SELECT * FROM derived_src) i",
+                vec!["UserValue"],
+            ),
+            (
+                "SELECT x.MIXEDALIAS FROM (SELECT UPPER(name) AS MixedAlias FROM derived_src) x",
+                vec!["MixedAlias"],
+            ),
+        ] {
+            assert_projection_names(
+                &engine,
+                &mut session,
+                &format!("{body} LIMIT {limit}"),
+                &expected,
+            );
+        }
+    }
+}
+
+#[test]
 fn metadata_naming_projection_preserves_bound_names_and_aliases() {
     let dir = tempdir();
     let engine = open_test_engine(dir.path());

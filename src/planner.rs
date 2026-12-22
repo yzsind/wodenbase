@@ -5903,7 +5903,7 @@ fn scope_table_for_ref(
         let stubs = crate::engine::executor::cte::describe_definitions(&with.ctes, |query| {
             crate::engine::executor::select::describe_subquery_columns(db, query)
         })?;
-        let (mut columns, canonical_metadata_names) =
+        let (mut columns, _) =
             crate::engine::executor::cte::with_cte_registry_extended(stubs, || {
                 if let crate::parser::QueryExpr::Select(body) = &with.body {
                     let scope = build_column_scope(db, body, outer)?;
@@ -5927,7 +5927,7 @@ fn scope_table_for_ref(
         apply_derived_column_aliases(table, columns.iter_mut())?;
         return Ok(ScopeTable {
             base_schema: None,
-            canonical_metadata_names,
+            canonical_metadata_names: MetadataNamePolicy::PublishedSpelling,
             name: table.name.clone(),
             alias: table.alias.clone(),
             wildcard_columns: columns.clone(),
@@ -5937,7 +5937,6 @@ fn scope_table_for_ref(
     }
     if let Some(derived @ SubQuery::Rrf(_)) = derived {
         let described = crate::engine::executor::select::describe_subquery_columns(db, derived)?;
-        let canonical_metadata_names = MetadataNamePolicy::from_columns(&described);
         let mut columns = described
             .into_iter()
             .map(|column| column.name)
@@ -5945,7 +5944,7 @@ fn scope_table_for_ref(
         apply_derived_column_aliases(table, columns.iter_mut())?;
         return Ok(ScopeTable {
             base_schema: None,
-            canonical_metadata_names,
+            canonical_metadata_names: MetadataNamePolicy::PublishedSpelling,
             name: table.name.clone(),
             alias: table.alias.clone(),
             wildcard_columns: columns.clone(),
@@ -5981,7 +5980,7 @@ fn scope_table_for_ref(
         apply_derived_column_aliases(table, columns.iter_mut())?;
         return Ok(ScopeTable {
             base_schema: None,
-            canonical_metadata_names: inner_scope.projected_metadata_names(inner),
+            canonical_metadata_names: MetadataNamePolicy::PublishedSpelling,
             name: table.name.clone(),
             alias: table.alias.clone(),
             wildcard_columns: columns.clone(),
