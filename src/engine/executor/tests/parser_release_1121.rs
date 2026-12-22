@@ -440,3 +440,69 @@ fn parser_release_1121_statement_functionality() {
         QueryResponse::OkAffected { affected_rows: 1 }
     ));
 }
+
+#[test]
+fn derived_table_reuses_base_table_alias() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    exec(
+        &engine,
+        &mut s,
+        "CREATE TABLE c_login(id INT PRIMARY KEY, login_time INT)",
+    )
+    .unwrap();
+    exec(&engine, &mut s, "INSERT INTO c_login VALUES(1,10)").unwrap();
+    exec(
+        &engine,
+        &mut s,
+        "CREATE TABLE s_dict(id INT PRIMARY KEY, code VARCHAR(8), name VARCHAR(16))",
+    )
+    .unwrap();
+    exec(
+        &engine,
+        &mut s,
+        "INSERT INTO s_dict VALUES(1,'A','plate-type')",
+    )
+    .unwrap();
+    let expected = vec![vec![Value::Int(10), Value::String("plate-type".into())]];
+    assert_eq!(
+        rows(
+            &engine,
+            &mut s,
+            "SELECT t4.login_time, t4.name FROM c_login t4 \
+             LEFT JOIN (SELECT id, code, name FROM s_dict) t4 ON t4.code='A'"
+        ),
+        expected
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            &mut s,
+            "SELECT COUNT(1) FROM (SELECT t4.login_time, t4.name FROM c_login t4 \
+             LEFT JOIN (SELECT id, code, name FROM s_dict) t4 ON t4.code='A' \
+             ORDER BY t4.login_time DESC) TOTAL"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        exec(
+            &engine,
+            &mut s,
+            "SELECT t4.id FROM c_login t4 JOIN (SELECT id FROM s_dict) t4 ON 1=1"
+        )
+        .unwrap_err()
+        .code(),
+        1052
+    );
+    for sql in [
+        "SELECT * FROM (SELECT 1 x) t4 JOIN (SELECT 2 y) t4 ON 1=1",
+        "SELECT * FROM c_login t4 JOIN c_login t4 ON 1=1",
+    ] {
+        assert_eq!(
+            exec(&engine, &mut s, sql).unwrap_err().code(),
+            1066,
+            "{sql}"
+        );
+    }
+}

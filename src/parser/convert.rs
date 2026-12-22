@@ -2893,8 +2893,16 @@ pub(crate) fn validate_query_table_names(
             (default_database.unwrap_or(""), table.name.as_str())
         };
         let name = table.alias.as_deref().unwrap_or(object);
-        let mut key = String::with_capacity(database.len() + name.len() + 1);
-        key.push_str(database);
+        let mut key = String::with_capacity(database.len() + name.len() + 2);
+        if derived.is_some() {
+            // MySQL permits a derived table to reuse a base table's alias (the
+            // alias resolves across both tables; only ambiguous columns fail).
+            // Keep derived aliases in their own namespace so base/derived pairs
+            // do not raise ER_NONUNIQ_TABLE, while two derived aliases still do.
+            key.push('\u{1}');
+        } else {
+            key.push_str(database);
+        }
         key.push('\0');
         key.push_str(name);
         key.make_ascii_lowercase();
