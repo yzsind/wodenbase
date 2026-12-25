@@ -32,7 +32,7 @@ Usage: sudo bash install-systemd.sh [options]
 
 Installs /usr/local/bin/wodenbase, /etc/wodenbase/wodenbase.cnf and wodenbase.service.
 Does not start the service or enable startup at boot; manage these manually.
-New instances use /var/lib/wodenbase and listen on all IPv4 addresses (0.0.0.0:8738).
+New instances use /var/lib/wodenbase and listen on loopback (127.0.0.1:8738); set host in the config for remote access.
 A random initial root password is stored in the private config file.
 Existing config and data are preserved. Different installed binaries or unit
 files are rejected; this script is not an upgrade or data-migration tool.

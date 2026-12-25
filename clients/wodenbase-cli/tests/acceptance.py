@@ -515,6 +515,7 @@ def main():
         parser.error('--output must be below /tmp/mydb')
     WORK.mkdir(parents=True, exist_ok=True)
     ENV = {k: v for k,v in os.environ.items() if not k.startswith('WB_CLI_')}
+    ENV['WB_ROOT_PASSWORD'] = 'root'
     ENV.update(TMPDIR=str(WORK), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     server = None
     if OPTIONS.server_binary:

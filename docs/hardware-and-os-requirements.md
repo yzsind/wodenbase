@@ -197,8 +197,8 @@ cache and the process itself.
 
 ## Network
 
-The SQL service listens on all IPv4 interfaces (`0.0.0.0`) on port `8738` by
-default; restrict it with `--host` for local-only deployments. TLS is
+The SQL service listens on loopback (`127.0.0.1`) on port `8738` by default;
+set `--host` for deployments that accept remote connections. TLS is
 advertised by default using an ephemeral self-signed certificate when no
 certificate is configured. Replication links (both MySQL-source and native
 physical replication) need reachable TCP connectivity between the nodes; there

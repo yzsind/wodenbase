@@ -24,7 +24,7 @@ def port():
 
 def env(data, extra=None):
     v = {k: v for k,v in os.environ.items() if not k.startswith('WB_')}
-    v.update(WB_DATA_DIR=str(data), WB_TOKIO_WORKERS='2', WB_DATA_DIR_LOCK_WAIT_MS='0')
+    v.update(WB_DATA_DIR=str(data), WB_ROOT_PASSWORD='root', WB_TOKIO_WORKERS='2', WB_DATA_DIR_LOCK_WAIT_MS='0')
     v.update(extra or {}); return v
 
 def conn(p, user='root'):

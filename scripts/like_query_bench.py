@@ -173,7 +173,7 @@ def main(case_factory=None):
                      "--data-dir", str(directory / "wodenbase-data"), "--ssl-mode", "disabled"],
         }
         environment = {key: value for key, value in os.environ.items() if not key.startswith("WB_")}
-        environment.update(WB_BUFFER_POOL_PAGES="65536", WB_MEMORY_TARGET="2G", WB_SLOW_QUERY_LOG="OFF")
+        environment.update(WB_ROOT_PASSWORD="root", WB_BUFFER_POOL_PAGES="65536", WB_MEMORY_TARGET="2G", WB_SLOW_QUERY_LOG="OFF")
         result["commands"] = commands
         for name, port, password in [("mysql", args.mysql_port, ""), ("wodenbase", args.wb_port, "root")]:
             log_path = directory / f"{name}.log"

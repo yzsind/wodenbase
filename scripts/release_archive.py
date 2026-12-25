@@ -48,7 +48,7 @@ run `sudo systemctl enable wodenbase.service`.
 
 The installer uses a dedicated `wodenbase` account, `/usr/local/bin/wodenbase`,
 `/etc/wodenbase/wodenbase.cnf`, and `/var/lib/wodenbase`. New instances listen on
-`0.0.0.0:8738` (all IPv4 interfaces); a random initial root password is stored in
+`127.0.0.1:8738` (set `host` for remote access); a random initial root password is stored in
 the private config file (read it with `sudo cat /etc/wodenbase/wodenbase.cnf`). Existing accounts keep their
 passwords. Existing config and data are preserved. The installer does not migrate
 the `./data` directory used by the quick start; review the config and select
@@ -101,16 +101,17 @@ Start the server:
 {server} --data-dir ./data --port 8738
 ```
 
-By default, the server listens on `0.0.0.0:8738` (all IPv4 interfaces).
+By default, the server listens on `127.0.0.1:8738`. Use `--host` for remote access.
 Open another terminal in the same directory and connect locally.
 
 ```{shell}
 {client} --no-config -h127.0.0.1 -P8738 -uroot -p test
 ```
 
-A fresh data directory creates the loopback-only `root@localhost` account with
-password `root`. Set the `WB_ROOT_PASSWORD` environment variable before the
-first startup to choose a different password. TLS is advertised by default.
+A fresh data directory creates the loopback-only `root@localhost` account. The
+server prints its random initial password in the first terminal. Set the
+`WB_ROOT_PASSWORD` environment variable before the first startup to choose the
+password. TLS is advertised by default.
 
 At the SQL prompt, check your connection and try a vector distance calculation.
 

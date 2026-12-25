@@ -35,6 +35,7 @@ class Cluster:
             if not key.startswith("WB_")
         }
         environment.update(
+            WB_ROOT_PASSWORD="root",
             WB_REPL_AUTH_TOKEN="local-audit-regression-token-20261207",
             WB_REPL_BIND_HOST="127.0.0.1",
             WB_REPL_PORT=str(repl),

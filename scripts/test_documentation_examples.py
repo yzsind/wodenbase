@@ -175,7 +175,7 @@ def main():
             WB_REST_TLS_MODE="disabled",
             WB_REST_PORT=str(rest_port),
         )
-        assert "default 0.0.0.0" in subprocess.check_output(
+        assert "default 127.0.0.1" in subprocess.check_output(
             [str(args.binary.resolve()), "--help"], text=True
         )
         checks.append("startup-default-host")

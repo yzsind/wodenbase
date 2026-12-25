@@ -150,7 +150,7 @@ def server(binary, data, port, log_path, environment):
                "--data-dir", str(data), "--ssl-mode", "disabled"]
     with Path(log_path).open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
-                                   env={**os.environ, **environment})
+                                   env={"WB_ROOT_PASSWORD": os.getenv("WB_PASSWORD", "root"), **os.environ, **environment})
         try:
             deadline = time.monotonic() + 60
             while True:

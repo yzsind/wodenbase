@@ -63,7 +63,7 @@ def main():
 
     def start():
         nonlocal proc
-        env = dict(os.environ, WB_DATA_DIR=str(root / "data"))
+        env = dict(os.environ, WB_DATA_DIR=str(root / "data"), WB_ROOT_PASSWORD="root")
         proc = subprocess.Popen([str(args.wb_bin.resolve()), "--host", "127.0.0.1", "--port", str(args.replica_port)],
                                 env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 30

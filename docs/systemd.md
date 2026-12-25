@@ -45,13 +45,14 @@ download software or build from source.
 | Configuration | `/etc/wodenbase/wodenbase.cnf` |
 | Default data directory | `/var/lib/wodenbase` |
 | Service unit | `/etc/systemd/system/wodenbase.service` |
-| New-instance listener | `0.0.0.0:8738` (all IPv4 interfaces) |
+| New-instance listener | `127.0.0.1:8738` (loopback only) |
 | New-instance durability | `strict` |
 
 The generated configuration omits `host`, using the server's default listener.
-Existing configurations are preserved. To change an earlier installation that
-specifies `host = 127.0.0.1`, remove that setting from `/etc/wodenbase/wodenbase.cnf` and
-restart the service.
+Existing configurations are preserved. To accept remote connections, set
+`host = 0.0.0.0` or a specific address in `/etc/wodenbase/wodenbase.cnf` and
+restart the service. Configurations without `host` listened on all IPv4
+interfaces before this default changed; set it before upgrading them.
 
 For a new configuration, the installer generates a random initial root password
 and saves it in `wodenbase.cnf` with mode `0640`, owned by `root:wodenbase`. Read it locally:

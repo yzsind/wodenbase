@@ -10,6 +10,7 @@ import concurrent.futures
 import http.client
 import json
 from pathlib import Path
+import os
 import socket
 import ssl
 import subprocess
@@ -50,7 +51,7 @@ def main():
             str(args.binary.resolve()), "--data-dir", str(data), "--host", "127.0.0.1",
             "--port", str(sql_port), "--rest-enabled", "ON", "--rest-port", str(rest_port),
             "--rest-tls-mode", "required" if args.tls else "disabled",
-        ], stdout=log, stderr=log)
+        ], stdout=log, stderr=log, env=dict(os.environ, WB_ROOT_PASSWORD="root"))
         for _ in range(600):
             if proc.poll() is not None:
                 raise RuntimeError("server exited; inspect server.log")

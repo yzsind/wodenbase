@@ -1648,7 +1648,7 @@ degenerate into no-ops.
 
 - **Product version** `1.1.5`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
 - **Default port**: 8738; **pre-created database**: `test` (`DATABASE()` is NULL when the connection specifies no database, and unqualified table names report 1046); **default data directory**: `./data`.
-- **Default account**: `'root'@'localhost'` / `root` (bootstrap only; changeable via `WB_ROOT_PASSWORD`);
+- **Default account**: `'root'@'localhost'` (bootstrap only; password from `WB_ROOT_PASSWORD`, or random and printed at first startup);
   the local TCP loopback matches localhost, and no remote root account is created by default.
 - **Default authentication plugin**: `caching_sha2_password`.
 - **Default build**: `tls`, `fast-alloc` (mimalloc), and `zstd-compression`. The MySQL
@@ -1659,11 +1659,11 @@ degenerate into no-ops.
 # Build the current source checkout (see the project README)
 # cargo build --release --locked
 # Add target/release to PATH, or invoke target/release/wodenbase directly
-wodenbase --port 3307
+WB_ROOT_PASSWORD=root wodenbase --port 3307
 
 # Or build and run a local Docker image; see docs/docker.md
 # docker build -t wodenbase:local .
-# docker run -d -p 127.0.0.1:3307:8738 wodenbase:local
+# docker run -d -e WB_ROOT_PASSWORD=root -p 127.0.0.1:3307:8738 wodenbase:local
 
 # Smoke test
 mysql -h127.0.0.1 -P3307 -uroot -proot test -e "SELECT 1"

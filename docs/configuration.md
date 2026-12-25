@@ -14,7 +14,7 @@ supply a path for you. The server does not scan `/etc/my.cnf`, the user's home
 directory or the data directory for startup files. It rejects `!include`,
 `!includedir`, `--defaults-file`, group suffixes and `print-defaults`.
 
-The MySQL listener defaults to `0.0.0.0:8738` (all IPv4 interfaces).
+The MySQL listener defaults to `127.0.0.1:8738` (loopback only).
 Change the address with `--host`, `WB_HOST` or `host` in the file.
 Change the port with `--port`, `WB_PORT` or `port` in the file.
 Check [precedence](#precedence-and-when-settings-take-effect) when combining

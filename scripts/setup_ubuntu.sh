@@ -262,7 +262,7 @@ wodenbase development environment is ready.
 
 Start a disposable development server:
   cd ${REPO_ROOT}
-  WB_DATA_DIR=/tmp/mydb/data cargo run -- --host 127.0.0.1 --port 3307
+  WB_ROOT_PASSWORD=root WB_DATA_DIR=/tmp/mydb/data cargo run -- --host 127.0.0.1 --port 3307
 
 In another terminal:
   mysql -h127.0.0.1 -P3307 -uroot -proot --ssl-mode=DISABLED test
