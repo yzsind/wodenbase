@@ -23,11 +23,11 @@ jobs:
     name: Dependency advisories, licenses and sources
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny --locked --all-features check advisories licenses sources
@@ -36,7 +36,7 @@ jobs:
     name: Format, features and high-confidence lints
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Keep internal docs out of Git
         run: |
           tracked_files=$(git ls-files -- docs-internal)
@@ -45,15 +45,15 @@ jobs:
             printf '%s\n' "$tracked_files"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
       - run: scripts/render_storage_format_versions.sh --check
       - run: python3 scripts/check_docs.py
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - run: python3 -m pip install -r scripts/requirements.txt
@@ -77,8 +77,8 @@ jobs:
       CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
       - uses: ./.github/actions/rust-build-cache
@@ -88,7 +88,7 @@ jobs:
       - run: mkdir -p /tmp/mydb
       - run: cargo nextest archive --locked --archive-file /tmp/mydb/tests.tar.zst
       # All workers receive the same history snapshot, including on a cache miss.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: /tmp/mydb/ci-test-timings
           key: ci-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
@@ -100,7 +100,7 @@ jobs:
           else
             cp scripts/ci_test_timings.json /tmp/mydb/test-timings.json
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tests-default
           path: |
@@ -121,9 +121,9 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/install-nextest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: tests-default
           path: /tmp/mydb/test-archive
@@ -135,7 +135,7 @@ jobs:
           --timings /tmp/mydb/test-archive/test-timings.json
           -- --profile ci --no-fail-fast
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           # Keep retries distinct so downloads cannot select an older same-name report.
           name: test-results-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -155,8 +155,8 @@ jobs:
           BUILD_RESULT: ${{ needs.test-build.result }}
           TEST_RESULT: ${{ needs.test-shard.result }}
         run: test "$BUILD_RESULT" = success && test "$TEST_RESULT" = success
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: test-results-*
           path: /tmp/mydb/completed-shards
@@ -165,7 +165,7 @@ jobs:
           python3 scripts/ci_test_shards.py
           --reports /tmp/mydb/completed-shards
           --output /tmp/mydb/ci-test-timings/timings.json
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: /tmp/mydb/ci-test-timings
           key: ci-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
@@ -174,14 +174,14 @@ jobs:
     name: Native recovery and binary protocol gates
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
       - uses: ./.github/actions/rust-build-cache
         with:
           key: native-readiness
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       # 1.2.3 drops the final OK packet on cold non-TLS RSA authentication.
@@ -216,7 +216,7 @@ jobs:
             --candidate target/debug/wodenbase \
             --output /tmp/mydb/storage-format-compatibility-ci
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-readiness
           path: |
@@ -248,11 +248,11 @@ jobs:
           - name: all-features
             args: --all-features
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: feature-${{ matrix.name }}
       - run: cargo check --locked --all-targets ${{ matrix.args }}
@@ -261,11 +261,11 @@ jobs:
     name: Minimum supported Rust 1.95
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv-1.95
       - run: cargo check --locked --all-targets
@@ -276,9 +276,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/install-nextest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: tests-default
           path: /tmp/mydb/test-archive
@@ -303,7 +303,7 @@ jobs:
           --output /tmp/mydb/mtr-run
           -- --profile ci --run-ignored only --no-capture mtr_triage
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mtr-triage-report
           path: /tmp/mydb/mtr-report

@@ -30,16 +30,16 @@ jobs:
         shell: pwsh
     steps:
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           components: llvm-tools-preview
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: actions/cache/restore@v4
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: windows-cache
         with:
           path: |
@@ -53,7 +53,7 @@ jobs:
           $pgoArgs = @()
           if ('${{ inputs.pgo }}' -eq 'true') { $pgoArgs += '--pgo' }
           python scripts/package_release.py --output C:/tmp/mydb/release-windows --build-dir C:/tmp/mydb/release-windows-build @pgoArgs
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: always()
         with:
           path: |
@@ -63,7 +63,7 @@ jobs:
       - name: Verify extracted package
         run: |
           python scripts/verify_release_package.py --package (Get-ChildItem C:/tmp/mydb/release-windows/wodenbase-*-windows-x86_64.zip).FullName --output C:/tmp/mydb/release-windows-smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wodenbase-release-windows-x86_64
           path: |
@@ -74,7 +74,7 @@ jobs:
             C:/tmp/mydb/release-windows-smoke/result.json
           if-no-files-found: error
           compression-level: 0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: wodenbase-release-windows-diagnostics
@@ -86,11 +86,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: /tmp/mydb/linux-glibc217
           key: release-glibc217-rust195-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'clients/wodenbase-cli/Cargo.lock', 'scripts/build_linux_glibc217.py', 'scripts/nextest-release.env') }}
@@ -111,7 +111,7 @@ jobs:
           python3 scripts/verify_release_package.py \
             --package /tmp/mydb/release-linux/wodenbase-*-linux-x86_64.tar.gz \
             --output /tmp/mydb/release-linux-smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wodenbase-release-linux-x86_64
           path: |
@@ -124,7 +124,7 @@ jobs:
             /tmp/mydb/linux-glibc217/build-manifest.json
           if-no-files-found: error
           compression-level: 0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: wodenbase-release-linux-diagnostics

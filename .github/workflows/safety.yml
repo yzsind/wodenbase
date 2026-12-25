@@ -38,21 +38,23 @@ jobs:
       CARGO_INCREMENTAL: '0'
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: mkdir -p /tmp/mydb
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends lld
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-fuzz@0.13.2
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tests/fuzz -> /tmp/mydb/fuzz/build
           key: safety-asan
       # Pull requests fuzz the freshly seeded corpora only: replaying the
       # accumulated corpus spends minutes per target on inputs a 10-second
       # smoke campaign does not need. Scheduled runs keep corpus evolution.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: github.event_name == 'schedule'
         with:
           path: /tmp/mydb/fuzz/corpus
@@ -71,7 +73,7 @@ jobs:
           --jobs 3
           ${{ github.event_name != 'schedule' && '--skip-slow-triage --skip-target sql_execution_differential' || '' }}
       - if: always() && github.event_name != 'schedule'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-evidence
           path: |
@@ -82,7 +84,7 @@ jobs:
             /tmp/mydb/fuzz/artifacts
           retention-days: 14
       - if: always() && github.event_name == 'schedule'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-evidence-corpus
           path: |
@@ -104,9 +106,9 @@ jobs:
       CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: mkdir -p /tmp/mydb
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
       - uses: ./.github/actions/rust-build-cache
@@ -126,15 +128,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: mkdir -p /tmp/mydb
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: safety-jepsen
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '21'
@@ -143,11 +145,11 @@ jobs:
           curl --fail --location https://raw.githubusercontent.com/technomancy/leiningen/2.12.0/bin/lein --output /tmp/mydb/lein
           chmod +x /tmp/mydb/lein
           echo /tmp/mydb >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.m2/repository
           key: safety-lein-${{ hashFiles('tests/jepsen/project.clj') }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - run: python3 -m pip install -r scripts/requirements.txt
@@ -179,7 +181,7 @@ jobs:
       - name: Syscall I/O fault gates
         run: python3 tests/jepsen/scripts/run_io.py --binary target/debug/wodenbase --output /tmp/mydb/safety/io
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jepsen-evidence
           path: /tmp/mydb/safety
@@ -191,18 +193,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: mkdir -p /tmp/mydb
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: safety-mysql-receiver
-      - uses: shogo82148/actions-setup-mysql@v1
+      - uses: shogo82148/actions-setup-mysql@e9b8c2c44bcbe63cf28905ab9fc8dd2ebb017abc # v1.57.0
         with:
           mysql-version: '8.0'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - run: python3 -m pip install -r scripts/requirements.txt
@@ -222,7 +224,7 @@ jobs:
             --semi-sync \
             --output /tmp/mydb/safety/receiver/semi-sync
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mysql-receiver-evidence
           path: /tmp/mydb/safety/receiver

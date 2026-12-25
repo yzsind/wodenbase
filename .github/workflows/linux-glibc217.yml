@@ -13,11 +13,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: /tmp/mydb/linux-glibc217
           key: glibc217-rust195-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'scripts/build_linux_glibc217.py', 'scripts/nextest-release.env') }}
@@ -44,7 +44,7 @@ jobs:
           /tmp/mydb/protocol-venv/bin/python scripts/verify_linux_compat.py \
             --build /tmp/mydb/linux-glibc217 \
             --output /tmp/mydb/centos-runtime --images centos7,centos8,centos9 --full-tests
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: wodenbase-linux-glibc217-release-and-evidence
