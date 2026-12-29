@@ -99,7 +99,7 @@ def server(binary, root):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    env = dict(os.environ, WB_AUDIT_LOG=str(data), TMPDIR=str(root))
+    env = dict(os.environ, WB_ROOT_PASSWORD="root", WB_AUDIT_LOG=str(data), TMPDIR=str(root))
     with (root / "server.log").open("wb") as log:
         process = subprocess.Popen([binary, "--host", "127.0.0.1", "--port", str(port), "--data-dir", str(data)], env=env, stdout=log, stderr=log)
         try:

@@ -125,17 +125,18 @@ point:
 | Logging | `--slow-sql-ms`, `--general-log`, `--slow-query-log`, `--log-output` |
 | binlog source | `--log-bin`, `--server-id`, `--binlog-checksum`, `--sync-binlog` |
 
-The SQL service listens on `0.0.0.0` by default (all IPv4 interfaces). This can
+The SQL service listens on `127.0.0.1` by default (loopback only). This can
 be overridden with `--host`, the `host` option in the config file (alias
-`bind_address`), or the environment variable `WB_HOST`. For local-only
-connections, choose a loopback address.
+`bind_address`), or the environment variable `WB_HOST`. To accept remote
+connections, choose a reachable address or `0.0.0.0` for all IPv4 interfaces.
 
 The default administrator for a fresh data directory is `'root'@'localhost'`,
 which may only log in through the loopback address; this does not affect remote
-connections from other authorized accounts. The default password is `root`; the
-initial password can be set with `WB_ROOT_PASSWORD`. This default does not
-modify accounts already stored in an existing data directory. Change the default
-password before exposing the listener beyond loopback; see
+connections from other authorized accounts. The initial
+password can be set with `WB_ROOT_PASSWORD`. If it is unset, the server generates
+a random password and prints it once to standard error while initializing the
+directory. Neither modifies accounts already stored in an existing data directory.
+Treat the startup log as sensitive until you change a generated password; see
 [Security Deployment](security-deployment.md).
 
 The slow query log is enabled by default (`slow_query_log=ON`) and writes to the

@@ -71,7 +71,8 @@ SELECT 1;
 
 A fresh data directory includes the `test` database and `root@localhost`.
 `WB_ROOT_PASSWORD` sets the initial password only; it does not change accounts
-in an existing data volume. If omitted on first start, the password is `root`.
+in an existing data volume. If omitted on first start, a random
+password is generated and printed once; read it with `docker logs`.
 For [offline password recovery](https://github.com/yzsind/wodenbase/blob/main/docs/password-recovery.md), stop the database container
 and use the same data volume and OS UID in a separate recovery container.
 TLS is advertised by default using a temporary self-signed certificate when no

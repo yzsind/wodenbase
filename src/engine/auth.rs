@@ -2134,7 +2134,7 @@ impl AuthCatalog {
     }
 
     pub fn ensure_bootstrap_root(&mut self) {
-        let password = crate::util::env::var("WB_ROOT_PASSWORD").unwrap_or_else(|_| "root".into());
+        let password = bootstrap_root_password();
         let root = AccountKey::new("root", "localhost");
         self.accounts.entry(account_id(&root)).or_insert_with(|| {
             let plugin = default_auth_plugin();
@@ -3140,6 +3140,45 @@ pub fn verify_auth_response(plugin: &str, stored: &str, password: &[u8], seed: &
 
 /// MySQL SHA-2 plugins use MAX_PLAINTEXT_LENGTH = 256 bytes. Bound
 /// untrusted inputs before SHA-crypt's quadratic password expansion.
+static GENERATED_ROOT_PASSWORD: OnceLock<String> = OnceLock::new();
+
+/// Give a fresh data directory a random root password when `WB_ROOT_PASSWORD`
+/// is unset. Server entry points call this before opening storage; embedded
+/// engines keep the documented fixed default because they have no operator log.
+pub fn enable_generated_root_password() {
+    GENERATED_ROOT_PASSWORD.get_or_init(|| {
+        let mut random = [0u8; 24];
+        OsRng.fill_bytes(&mut random);
+        random.iter().map(|byte| format!("{byte:02x}")).collect()
+    });
+}
+
+fn select_root_password(configured: Option<String>, generated: Option<&str>) -> String {
+    configured.unwrap_or_else(|| generated.unwrap_or("root").to_string())
+}
+
+pub(crate) fn bootstrap_root_password() -> String {
+    select_root_password(
+        crate::util::env::var("WB_ROOT_PASSWORD").ok(),
+        GENERATED_ROOT_PASSWORD.get().map(String::as_str),
+    )
+}
+
+/// Print the generated password. Call only while bootstrapping a fresh data
+/// directory, before the account becomes durable: a failure in between leaves
+/// an unused password in the log instead of an account nobody can open.
+pub(crate) fn announce_generated_root_password() {
+    if crate::util::env::var("WB_ROOT_PASSWORD").is_ok() {
+        return;
+    }
+    if let Some(password) = GENERATED_ROOT_PASSWORD.get() {
+        eprintln!(
+            "wodenbase: generated initial password for root@localhost: {password}\n\
+             wodenbase: change it with ALTER USER; set WB_ROOT_PASSWORD before the first start to choose your own"
+        );
+    }
+}
+
 pub(crate) fn validate_password_length(plugin: &str, password: &str) -> Result<(), QueryError> {
     if matches!(plugin, "caching_sha2_password" | "sha256_password") && password.len() > 256 {
         return Err(mysql_errors::error(
@@ -4867,6 +4906,15 @@ mod account_index_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn root_password_prefers_configuration_then_generated_then_embedded_default() {
+        let generated = Some("generated");
+        assert_eq!(select_root_password(Some("set".into()), generated), "set");
+        assert_eq!(select_root_password(Some(String::new()), generated), "");
+        assert_eq!(select_root_password(None, generated), "generated");
+        assert_eq!(select_root_password(None, None), "root");
     }
 
     #[test]

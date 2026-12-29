@@ -75,7 +75,7 @@ On Windows, run the equivalent command in PowerShell:
 .\wodenbase.exe --data-dir ./data --port 8738
 ```
 
-By default, wodenbase listens on `0.0.0.0:8738` (all IPv4 interfaces).
+By default, wodenbase listens on `127.0.0.1:8738`. Use `--host` to accept remote connections.
 These commands store data in `./data`. Leave this terminal open.
 
 ### Connect and try SQL
@@ -100,8 +100,9 @@ mysql -h127.0.0.1 -P8738 -uroot -p test
 ```
 
 A fresh data directory includes the `test` database and a loopback-only
-`root@localhost` account. At the prompt, enter `root` unless you set
-`WB_ROOT_PASSWORD` before first startup. This setting leaves existing accounts
+`root@localhost` account. The server prints its random initial password in the
+first terminal on first startup; enter it at the prompt. To choose the password,
+set `WB_ROOT_PASSWORD` before first startup. This setting leaves existing accounts
 unchanged. See [password recovery](docs/password-recovery.md) for a lost password
 and [security deployment](docs/security-deployment.md) before allowing remote access.
 

@@ -54,6 +54,7 @@ class WbInstance:
             self.data_dir,
         ] + self.extra_args
         env = os.environ.copy()
+        env["WB_ROOT_PASSWORD"] = "root"
         env.update(self.env_extra)
         self._log_file = open(self.log_path, "ab")
         self.proc = subprocess.Popen(

@@ -617,10 +617,11 @@ impl Database {
             self.persist_vector_purge_ledger()?;
             crate::engine::auth::validate_password_length(
                 &crate::engine::auth::default_auth_plugin(),
-                &crate::util::env::var("WB_ROOT_PASSWORD").unwrap_or_else(|_| "root".into()),
+                &crate::engine::auth::bootstrap_root_password(),
             )?;
             let bootstrap =
                 crate::storage::naming::migrate_catalog(super::catalog::empty_catalog());
+            crate::engine::auth::announce_generated_root_password();
             self.bootstrap_catalog_store(&bootstrap)?;
             self.catalog.replace_live(bootstrap)?;
             if self.config.durability != DurabilityMode::Memory {

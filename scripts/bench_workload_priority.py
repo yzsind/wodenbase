@@ -85,6 +85,7 @@ class Server:
         self.log = log.open("wb")
         env = {key: value for key, value in os.environ.items() if not key.startswith("WB_")}
         env["WB_DATA_DIR"] = str(data)
+        env["WB_ROOT_PASSWORD"] = "root"
         if enabled is not None:
             env["WB_WORKLOAD_PRIORITY_ENABLED"] = "1" if enabled else "0"
         env.update(overrides or {})
